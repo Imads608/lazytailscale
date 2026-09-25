@@ -2,7 +2,7 @@
 
 A keyboard-driven terminal UI for Tailscale, in the spirit of lazygit and lazydocker.
 
-> **Status:** the design has been validated; implementation has not started.
+> **Status:** the design has been validated; implementation has not started and is tracked in [#1](https://github.com/Imads608/lazytailscale/issues/1).
 
 ## Design decisions
 
