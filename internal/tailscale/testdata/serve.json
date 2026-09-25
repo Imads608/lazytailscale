@@ -1,0 +1,19 @@
+{
+  "TCP": {
+    "443": {"HTTPS": true},
+    "80": {"HTTP": true},
+    "5432": {"TCPForward": "127.0.0.1:5432"}
+  },
+  "Web": {
+    "desktop.tail1234.ts.net:443": {
+      "Handlers": {
+        "/": {"Proxy": "http://127.0.0.1:3000"},
+        "/docs": {"Path": "/srv/docs"}
+      }
+    },
+    "desktop.tail1234.ts.net:80": {
+      "Handlers": {"/": {"Text": "hello"}}
+    }
+  },
+  "AllowFunnel": {"desktop.tail1234.ts.net:443": true}
+}

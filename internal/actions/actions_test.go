@@ -1,0 +1,192 @@
+package actions
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Imads608/lazytailscale/internal/tailscale"
+)
+
+func snap(t *testing.T) tailscale.Snapshot {
+	t.Helper()
+	b, err := os.ReadFile("../tailscale/testdata/status.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := tailscale.ParseStatus(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func peer(t *testing.T, s tailscale.Snapshot, name string) tailscale.Node {
+	t.Helper()
+	for _, p := range s.Peers {
+		if p.Name == name {
+			return p
+		}
+	}
+	t.Fatalf("no peer %s", name)
+	return tailscale.Node{}
+}
+
+func byKey(acts []Action) map[string]Action {
+	m := map[string]Action{}
+	for _, a := range acts {
+		m[a.Key] = a
+	}
+	return m
+}
+
+func TestMutatingAndElevatedActionsRequireConfirmation(t *testing.T) {
+	s := snap(t)
+	c := Context{Snap: s}
+	var all []Action
+	all = append(all, Self(c)...)
+	for _, p := range s.Peers {
+		all = append(all, Peer(c, p)...)
+	}
+	all = append(all, Serve(c, tailscale.ServeRoute{Proto: "https", Host: "h", Port: 443, Path: "/", Target: "x"})...)
+	all = append(all, Account(c, tailscale.Account{ID: "c3d4", Login: "u@w", Tailnet: "w"})...)
+	for _, a := range all {
+		if a.Mode == Elevated && (!a.Confirm || !a.Op.Valid()) {
+			t.Errorf("%s: elevated actions must confirm and carry a valid op", a.Label)
+		}
+		if a.Mode == Elevated && a.Op.Name() != "list-accounts" && !a.Refresh {
+			t.Errorf("%s: state-changing actions must refresh afterwards", a.Label)
+		}
+	}
+}
+
+func TestSelfRunningVsStopped(t *testing.T) {
+	s := snap(t)
+	acts := byKey(Self(Context{Snap: s}))
+	if acts["d"].Op.Name() != "down" || acts["u"].Label != "" {
+		t.Fatalf("running node should offer disconnect only: %+v", acts)
+	}
+	if acts["x"].Op.Name() != "clear-exit-node" {
+		t.Fatal("exit node in use should offer clearing it")
+	}
+	if acts["c"].Text != "100.80.0.10" || acts["C"].Text != "desktop.tail1234.ts.net" {
+		t.Fatalf("copy actions = %+v %+v", acts["c"], acts["C"])
+	}
+	s.Backend = "Stopped"
+	acts = byKey(Self(Context{Snap: s}))
+	if acts["u"].Op.Name() != "up" || acts["d"].Label != "" {
+		t.Fatalf("stopped node should offer connect only")
+	}
+}
+
+func TestDisconnectWarnsWhenSessionIsOverTailnet(t *testing.T) {
+	s := snap(t)
+	if strings.Contains(byKey(Self(Context{Snap: s}))["d"].Risk, "cut off") {
+		t.Fatal("local session should not get the cut-off warning")
+	}
+	if !strings.Contains(byKey(Self(Context{Snap: s, OverTailnet: true}))["d"].Risk, "cut off") {
+		t.Fatal("tailnet session must be warned")
+	}
+}
+
+func TestPeerActions(t *testing.T) {
+	s := snap(t)
+	c := Context{Snap: s}
+
+	pi := byKey(Peer(c, peer(t, s, "raspberrypi")))
+	if strings.Join(pi["p"].Argv, " ") != "tailscale ping --c 5 --timeout 3s 100.80.0.20" || pi["p"].Kind != KindPing || pi["p"].Subject != "nPI2CNTRL" {
+		t.Fatalf("ping = %+v", pi["p"])
+	}
+	if strings.Join(pi["s"].Argv, " ") != "ssh raspberrypi.tail1234.ts.net" || pi["s"].Mode != Terminal {
+		t.Fatalf("ssh = %+v", pi["s"])
+	}
+	if strings.Join(pi["e"].Op.Args(), " ") != "set --exit-node=100.80.0.20" || pi["x"].Label != "" {
+		t.Fatalf("exit node option = %+v", pi["e"])
+	}
+	if pi["f"].Disabled != "" || pi["f"].Input == nil {
+		t.Fatal("Taildrop target should offer send file")
+	}
+
+	ex := byKey(Peer(c, peer(t, s, "exit-ca")))
+	if ex["x"].Op.Name() != "clear-exit-node" || ex["e"].Label != "" {
+		t.Fatal("current exit node should offer stopping, not setting")
+	}
+	if ex["f"].Disabled != "owned by a different user" {
+		t.Fatalf("send file disabled reason = %q", ex["f"].Disabled)
+	}
+	if wl := byKey(Peer(c, peer(t, s, "work-laptop"))); wl["f"].Disabled != "peer is offline" || wl["e"].Label != "" {
+		t.Fatalf("offline peer = %+v", wl["f"])
+	}
+}
+
+func TestSendFileValidatesAndPlans(t *testing.T) {
+	s := snap(t)
+	send := byKey(Peer(Context{Snap: s}, peer(t, s, "raspberrypi")))["f"]
+	dir := t.TempDir()
+	path := filepath.Join(dir, "report one.txt")
+	if err := os.WriteFile(path, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := send.Input.Complete(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.Confirm || a.Mode != Run || strings.Join(a.Argv, "|") != "tailscale|file|cp|"+path+"|100.80.0.20:" ||
+		!strings.Contains(a.Effect, "report one.txt (5 B)") {
+		t.Fatalf("planned = %+v", a)
+	}
+	for _, bad := range []string{"", dir, filepath.Join(dir, "missing")} {
+		if _, err := send.Input.Complete(bad); err == nil {
+			t.Errorf("Complete(%q) should fail", bad)
+		}
+	}
+}
+
+func TestServeActions(t *testing.T) {
+	c := Context{Snap: snap(t), GOOS: "linux"}
+	web := byKey(Serve(c, tailscale.ServeRoute{Proto: "https", Host: "desktop.tail1234.ts.net", Port: 443, Path: "/docs", Target: "/srv/docs", Funnel: true}))
+	if web["t"].URL != "https://desktop.tail1234.ts.net/docs" || strings.Join(web["o"].Argv, " ") != "xdg-open https://desktop.tail1234.ts.net/docs" {
+		t.Fatalf("web = %+v", web)
+	}
+	if strings.Join(web["D"].Op.Args(), " ") != "serve --https=443 --set-path=/docs off" || !strings.Contains(web["D"].Risk, "Funnel") {
+		t.Fatalf("disable = %+v", web["D"])
+	}
+	tcp := byKey(Serve(c, tailscale.ServeRoute{Proto: "tcp", Port: 5432, Target: "127.0.0.1:5432"}))
+	if tcp["t"].Addr != "100.80.0.10:5432" || tcp["o"].Label != "" || strings.Join(tcp["D"].Op.Args(), " ") != "serve --tcp=5432 off" {
+		t.Fatalf("tcp = %+v", tcp)
+	}
+	if mac := byKey(Serve(Context{Snap: c.Snap, GOOS: "darwin"}, tailscale.ServeRoute{Proto: "http", Host: "h", Port: 80, Path: "/"})); mac["o"].Argv[0] != "open" {
+		t.Fatal("macOS should use open")
+	}
+}
+
+func TestAccountActions(t *testing.T) {
+	c := Context{Snap: snap(t)}
+	cur := byKey(Account(c, tailscale.Account{ID: "a1b2", Login: "user@example.com", Selected: true}))
+	if cur["w"].Label != "" || cur["L"].Kind != KindAccounts {
+		t.Fatal("current account offers only reload")
+	}
+	other := byKey(Account(c, tailscale.Account{ID: "c3d4", Nickname: "Work", Login: "user@work.example", Tailnet: "work.example"}))
+	if strings.Join(other["w"].Op.Args(), " ") != "switch c3d4" || other["w"].Label != "Switch to Work" {
+		t.Fatalf("switch = %+v", other["w"])
+	}
+	if bad := byKey(Account(c, tailscale.Account{ID: "--bad"})); bad["w"].Disabled == "" {
+		t.Fatal("invalid account ids must disable switching")
+	}
+}
+
+func TestOverTailnet(t *testing.T) {
+	cases := map[string]bool{
+		"100.80.0.30 51234 100.80.0.10 22":              true,
+		"fd7a:115c:a1e0::1e 51234 fd7a:115c:a1e0::a 22": true,
+		"192.168.1.44 51234 192.168.1.10 22":            false,
+		"":                                              false,
+		"garbage":                                       false,
+	}
+	for in, want := range cases {
+		if got := OverTailnet(in); got != want {
+			t.Errorf("OverTailnet(%q) = %v", in, got)
+		}
+	}
+}
