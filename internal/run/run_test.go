@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestQuote(t *testing.T) {
@@ -54,5 +55,31 @@ func TestErrorWithoutStderrReportsExitStatus(t *testing.T) {
 	_, _, err := OS{}.Run(context.Background(), Command{Name: "false"})
 	if err == nil || !strings.Contains(err.Error(), "exited with status 1") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestOSRunnerStreamsStdin(t *testing.T) {
+	if _, err := exec.LookPath("cat"); err != nil {
+		t.Skip("cat not available")
+	}
+	out, _, err := OS{}.Run(context.Background(), Command{Name: "cat", Stdin: strings.NewReader("payload")})
+	if err != nil || string(out) != "payload" {
+		t.Fatalf("out=%q err=%v", out, err)
+	}
+}
+
+func TestTimeoutIsNotDefeatedByAGrandchildHoldingThePipes(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, err := OS{}.Run(ctx, Command{Name: "sh", Args: []string{"-c", "sleep 30 & wait"}})
+	if err == nil {
+		t.Fatal("expected the timeout to kill the command")
+	}
+	if elapsed := time.Since(start); elapsed > WaitDelay+2*time.Second {
+		t.Fatalf("Run took %s; WaitDelay should bound it", elapsed)
 	}
 }

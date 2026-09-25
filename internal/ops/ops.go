@@ -74,11 +74,36 @@ func ServeOff(proto string, port int, path string) (Op, error) {
 		if err := checkPath(path); err != nil {
 			return Op{}, err
 		}
-		if path != "/" {
-			args = append(args, "--set-path="+path)
-		}
+		// Always name the mount: without --set-path, tailscale removes every
+		// handler on the port, and its confirmation defaults to yes without a TTY.
+		args = append(args, "--set-path="+path)
 	}
 	return Op{"serve-off", append(args, "off")}, nil
+}
+
+var hostName = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$`)
+
+// SendFile sends stdin to target over Taildrop under the given file name.
+// Taildrop needs write access to tailscaled, so this is privileged for
+// non-operators; the caller streams the file itself, so root never opens a
+// path the user chose. target is a peer's IPv4 address or MagicDNS name.
+func SendFile(target, name string) (Op, error) {
+	if ip, err := netip.ParseAddr(target); err == nil {
+		if !ip.Is4() {
+			return Op{}, errors.New("Taildrop target must be an IPv4 address or a host name")
+		}
+	} else if !hostName.MatchString(target) {
+		return Op{}, fmt.Errorf("invalid Taildrop target %q", target)
+	}
+	if name == "" || name == "." || name == ".." || len(name) > 255 || strings.ContainsAny(name, "/\\") {
+		return Op{}, fmt.Errorf("invalid file name %q", name)
+	}
+	for _, r := range name {
+		if r < ' ' || r == 0x7f {
+			return Op{}, errors.New("file name contains control characters")
+		}
+	}
+	return Op{"send-file", []string{"file", "cp", "--name=" + name, "-", target + ":"}}, nil
 }
 
 func checkPath(p string) error {

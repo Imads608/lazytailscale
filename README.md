@@ -78,7 +78,7 @@ Selection shortcuts:
 | Selection | Keys |
 | --- | --- |
 | Peer | `p` ping · `s` SSH · `f` send file · `c` / `C` copy IP / DNS name · `e` / `x` use / stop using as exit node |
-| Status | `n` netcheck · `u` connect · `d` disconnect · `x` stop using exit node · `c` / `C` copy IP / DNS name |
+| Status | `n` netcheck · `u` connect (when stopped) · `d` disconnect · `o` open the login URL (when a login is needed) · `x` stop using exit node · `c` / `C` copy IP / DNS name |
 | Serve | `t` test · `o` open in browser · `c` copy URL · `D` disable |
 | Accounts | `L` load or reload accounts · `w` switch |
 
@@ -86,7 +86,7 @@ Selection shortcuts:
 
 Everything you can view comes from unprivileged commands: `tailscale status --json` and `tailscale serve status --json`.
 
-**Changes and root operations are plans first.** Before they run, you see the exact command, who it runs as, and its effect and risk. They run only after you press `y` (`enter` does not confirm). Read-only actions such as ping, netcheck, test and copy run immediately, and their exact command is logged.
+**Changes and root operations are plans first.** Before they run, you see the exact command, who it runs as, and its effect and risk. They run only after you press `y` (`enter` does not confirm). Read-only actions such as ping, netcheck, testing or opening a route, and copying run immediately, and their exact command is logged.
 
 **lazytailscale never makes you a Tailscale operator.** Each privileged operation is elevated individually and must come from a fixed allowlist, where arguments are validated and never passed through a shell:
 
@@ -94,8 +94,11 @@ Everything you can view comes from unprivileged commands: `tailscale status --js
 | --- | --- |
 | Connect / disconnect | `tailscale up` / `tailscale down` |
 | Set / clear exit node | `tailscale set --exit-node=<peer IP>` / `tailscale set --exit-node=` |
-| Disable a Serve route | `tailscale serve --<proto>=<port> [--set-path=<path>] off` |
+| Disable a Serve route | `tailscale serve --https=<port> --set-path=<path> off` (web) or `tailscale serve --tcp=<port> off` |
+| Send a file (Taildrop) | `tailscale file cp --name=<file name> - <peer>:` |
 | List / switch accounts | `tailscale switch --list --json` / `tailscale switch <profile ID>` |
+
+Taildrop needs write access to `tailscaled`, so sending a file is privileged too. lazytailscale opens the file as you and streams it to `tailscale file cp -` on stdin, so the root process never opens a path you chose. Disabling a web route always names its path; otherwise `tailscale serve` would remove every route on that port.
 
 With `--elevate sudo` (the default), lazytailscale first tries `sudo -n`. If a password is needed, it hands the terminal to `sudo` to prompt for it, then resumes. `doas` works the same way. `pkexec` always prompts through polkit. Use `none` only if your user already has operator rights.
 

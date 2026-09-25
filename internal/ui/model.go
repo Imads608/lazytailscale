@@ -269,6 +269,16 @@ func (m *Model) onResult(msg resultMsg) tea.Cmd {
 		m.accounts, m.accountsLoaded = accts, true
 		m.resync()
 		m.addLog(eOK, fmt.Sprintf("loaded %d accounts", len(accts)))
+	case actions.KindSwitch:
+		if msg.err != nil {
+			m.addLog(eFail, a.Label+": "+errText(msg), stderrLines(msg)...)
+			break
+		}
+		for i := range m.accounts {
+			m.accounts[i].Selected = m.accounts[i].ID == a.Subject
+		}
+		m.resync()
+		m.addLog(eOK, a.Label+": done")
 	default:
 		if msg.err != nil {
 			m.addLog(eFail, a.Label+": "+errText(msg), stderrLines(msg)...)

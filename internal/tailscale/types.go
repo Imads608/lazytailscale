@@ -11,6 +11,7 @@ import (
 // Snapshot is one consistent read of the local node's view of the tailnet.
 type Snapshot struct {
 	Backend    string // Running, Stopped, NeedsLogin, NeedsMachineAuth, Starting, NoState
+	AuthURL    string // where to log in, while Backend is NeedsLogin
 	Version    string
 	Tailnet    string
 	MagicDNS   string // MagicDNS suffix, e.g. tail1234.ts.net

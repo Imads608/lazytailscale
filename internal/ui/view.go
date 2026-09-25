@@ -126,6 +126,10 @@ func (m *Model) statusPanel(w, h int) string {
 		switch {
 		case m.snapErr != "":
 			health = stFail.Render("✖ " + m.snapErr)
+		case s.Backend == "NeedsLogin":
+			health = stWarn.Render("▲ login required")
+		case s.Backend == "NeedsMachineAuth":
+			health = stWarn.Render("▲ awaiting admin approval")
 		case len(s.Health) > 0:
 			health = stWarn.Render(fmt.Sprintf("▲ %d health warning%s", len(s.Health), plural(len(s.Health))))
 		}
@@ -314,6 +318,16 @@ func (m *Model) statusDetails(w int) []string {
 	d := []string{stBold.Render(s.Self.Name) + stDim.Render("  this device"), ""}
 	add := func(k, v string) { d = append(d, kv(k, v, w)...) }
 	add("Backend", s.Backend+" · v"+s.Version)
+	switch s.Backend {
+	case "NeedsLogin":
+		if s.AuthURL != "" {
+			d = append(d, styledKV("Log in at", s.AuthURL, w, stWarn)...)
+		} else {
+			d = append(d, styledKV("Login", "required: run `tailscale login` in a terminal", w, stWarn)...)
+		}
+	case "NeedsMachineAuth":
+		d = append(d, styledKV("Approval", "waiting for a tailnet admin to approve this device", w, stWarn)...)
+	}
 	add("Tailnet", s.Tailnet)
 	if s.Login != "" {
 		add("Account", s.Login)

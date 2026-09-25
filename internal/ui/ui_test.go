@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,6 +74,7 @@ type response struct {
 type fakeRunner struct {
 	mu    sync.Mutex
 	calls []string
+	stdin []string
 	resp  map[string]response
 }
 
@@ -81,6 +83,10 @@ func (r *fakeRunner) Run(_ context.Context, c run.Command) ([]byte, []byte, erro
 	defer r.mu.Unlock()
 	key := c.Name + " " + strings.Join(c.Args, " ")
 	r.calls = append(r.calls, key)
+	if c.Stdin != nil {
+		b, _ := io.ReadAll(c.Stdin)
+		r.stdin = append(r.stdin, string(b))
+	}
 	x, ok := r.resp[key]
 	if !ok {
 		return nil, []byte("unexpected command"), fmt.Errorf("unexpected command %s", key)
@@ -89,25 +95,28 @@ func (r *fakeRunner) Run(_ context.Context, c run.Command) ([]byte, []byte, erro
 }
 
 type harness struct {
-	t      *testing.T
-	m      *Model
-	src    *fakeSource
-	runner *fakeRunner
-	msgs   []tea.Msg
+	t        *testing.T
+	m        *Model
+	src      *fakeSource
+	runner   *fakeRunner
+	launched []string
+	msgs     []tea.Msg
 }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	src := &fakeSource{snap: fixtureSnapshot(t), accErr: errors.New("Access denied")}
 	r := &fakeRunner{resp: map[string]response{}}
+	h := &harness{t: t, src: src, runner: r}
 	m := New(Config{
-		Source:   src,
-		Exec:     &Executor{Bin: bin, Runner: r, Elev: elevate.Elevator{Method: elevate.Sudo, Bin: bin}},
+		Source: src,
+		Exec: &Executor{Bin: bin, Runner: r, Elev: elevate.Elevator{Method: elevate.Sudo, Bin: bin},
+			Launch: func(argv []string) error { h.launched = append(h.launched, strings.Join(argv, " ")); return nil }},
 		Interval: time.Millisecond,
 		GOOS:     "linux",
 		Now:      func() time.Time { return now },
 	})
-	h := &harness{t: t, m: m, src: src, runner: r}
+	h.m = m
 	h.m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
 	h.drive(m.Init())
 	if !m.loaded {
@@ -446,7 +455,7 @@ func TestSendFileAsksForPathThenPlans(t *testing.T) {
 	if err := os.WriteFile(path, []byte("hi"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	h.runner.resp["/usr/bin/tailscale file cp "+path+" 100.80.0.20:"] = response{}
+	h.runner.resp["sudo -n -- /usr/bin/tailscale file cp --name=notes.txt - 100.80.0.20:"] = response{}
 	h.selectPeer("raspberrypi")
 	h.press("f")
 	if h.m.pop == nil || h.m.pop.kind != popInput {
@@ -461,9 +470,63 @@ func TestSendFileAsksForPathThenPlans(t *testing.T) {
 	if h.m.pop == nil || h.m.pop.kind != popPlan || !strings.Contains(h.screen(), "notes.txt (2 B)") {
 		t.Fatalf("expected a plan:\n%s", h.screen())
 	}
+	if cmd, _ := h.m.cfg.Exec.Describe(h.m.pop.plan); cmd != "sudo /usr/bin/tailscale file cp --name=notes.txt - 100.80.0.20: < "+path {
+		t.Fatalf("plan command = %q", cmd)
+	}
 	h.press("y")
 	if len(h.runner.calls) != 1 || !strings.Contains(h.logText(), "Send file (Taildrop): done") {
 		t.Fatalf("calls=%v log=%s", h.runner.calls, h.logText())
+	}
+	if len(h.runner.stdin) != 1 || h.runner.stdin[0] != "hi" {
+		t.Fatalf("file contents must be streamed on stdin, got %q", h.runner.stdin)
+	}
+}
+
+func TestSwitchingAccountsMovesTheCheckmark(t *testing.T) {
+	h := newHarness(t)
+	h.runner.resp["sudo -n -- /usr/bin/tailscale switch --list --json"] = response{out: string(readFixture(t, "accounts.json"))}
+	h.runner.resp["sudo -n -- /usr/bin/tailscale switch c3d4"] = response{out: "Switching to account \"c3d4\"\n"}
+	h.press("4", "L", "y", "j", "w", "y")
+	if h.m.accounts[0].Selected || !h.m.accounts[1].Selected {
+		t.Fatalf("accounts after switch = %+v", h.m.accounts)
+	}
+	if _, acts := h.m.selection(); len(acts) != 1 || acts[0].Key != "L" {
+		t.Fatalf("the new current account should only offer reload, got %+v", acts)
+	}
+	h.press("k")
+	if _, acts := h.m.selection(); acts[0].Key != "w" {
+		t.Fatal("the previous account should now offer switching back")
+	}
+}
+
+func TestNeedsLoginShowsURLAndOpensIt(t *testing.T) {
+	h := newHarness(t)
+	s := fixtureSnapshot(t)
+	s.Backend, s.AuthURL = "NeedsLogin", "https://login.tailscale.com/a/abc123"
+	h.m.Update(snapshotMsg{snap: s})
+	out := h.screen()
+	if !strings.Contains(out, "login required") || !strings.Contains(out, "● NeedsLogin") {
+		t.Fatal(out)
+	}
+	h.press("1")
+	if !strings.Contains(h.screen(), "https://login.tailscale.com/a/abc123") {
+		t.Fatal(h.screen())
+	}
+	h.press("o")
+	if len(h.launched) != 1 || h.launched[0] != "xdg-open https://login.tailscale.com/a/abc123" || len(h.runner.calls) != 0 {
+		t.Fatalf("launched=%v calls=%v", h.launched, h.runner.calls)
+	}
+}
+
+func TestOpenRouteLaunchesDetached(t *testing.T) {
+	h := newHarness(t)
+	h.press("3", "j")
+	h.press("o")
+	if len(h.launched) != 1 || h.launched[0] != "xdg-open https://desktop.tail1234.ts.net/" || len(h.runner.calls) != 0 {
+		t.Fatalf("launched=%v calls=%v", h.launched, h.runner.calls)
+	}
+	if !strings.Contains(h.logText(), "Open in browser: opened https://desktop.tail1234.ts.net/") {
+		t.Fatal(h.logText())
 	}
 }
 

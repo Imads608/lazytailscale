@@ -80,6 +80,26 @@ func TestSelfRunningVsStopped(t *testing.T) {
 	}
 }
 
+func TestNeedsLoginOffersLoginURLInsteadOfBlockingUp(t *testing.T) {
+	s := snap(t)
+	s.Backend, s.AuthURL = "NeedsLogin", "https://login.tailscale.com/a/abc123"
+	acts := byKey(Self(Context{Snap: s, GOOS: "linux"}))
+	if acts["u"].Label != "" || acts["d"].Label != "" {
+		t.Fatal("tailscale up blocks forever while a login is pending; do not offer it")
+	}
+	if o := acts["o"]; o.Mode != Launch || strings.Join(o.Argv, " ") != "xdg-open https://login.tailscale.com/a/abc123" {
+		t.Fatalf("open login = %+v", o)
+	}
+	s.AuthURL = ""
+	if o := byKey(Self(Context{Snap: s}))["o"]; o.Disabled == "" {
+		t.Fatal("without a login URL the action should explain what to do")
+	}
+	s.Backend = "NeedsMachineAuth"
+	if acts := byKey(Self(Context{Snap: s})); acts["u"].Label != "" || acts["o"].Label != "" {
+		t.Fatal("awaiting approval: nothing to run")
+	}
+}
+
 func TestDisconnectWarnsWhenSessionIsOverTailnet(t *testing.T) {
 	s := snap(t)
 	if strings.Contains(byKey(Self(Context{Snap: s}))["d"].Risk, "cut off") {
@@ -132,7 +152,10 @@ func TestSendFileValidatesAndPlans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !a.Confirm || a.Mode != Run || strings.Join(a.Argv, "|") != "tailscale|file|cp|"+path+"|100.80.0.20:" ||
+	// Taildrop needs tailscaled write access, so the send is elevated, but
+	// the file is streamed from stdin so root never opens the user's path.
+	if !a.Confirm || !a.Long || a.Mode != Elevated || a.StdinFile != path ||
+		strings.Join(a.Op.Args(), "|") != "file|cp|--name=report one.txt|-|100.80.0.20:" ||
 		!strings.Contains(a.Effect, "report one.txt (5 B)") {
 		t.Fatalf("planned = %+v", a)
 	}
@@ -146,7 +169,7 @@ func TestSendFileValidatesAndPlans(t *testing.T) {
 func TestServeActions(t *testing.T) {
 	c := Context{Snap: snap(t), GOOS: "linux"}
 	web := byKey(Serve(c, tailscale.ServeRoute{Proto: "https", Host: "desktop.tail1234.ts.net", Port: 443, Path: "/docs", Target: "/srv/docs", Funnel: true}))
-	if web["t"].URL != "https://desktop.tail1234.ts.net/docs" || strings.Join(web["o"].Argv, " ") != "xdg-open https://desktop.tail1234.ts.net/docs" {
+	if web["t"].URL != "https://desktop.tail1234.ts.net/docs" || web["o"].Mode != Launch || strings.Join(web["o"].Argv, " ") != "xdg-open https://desktop.tail1234.ts.net/docs" {
 		t.Fatalf("web = %+v", web)
 	}
 	if strings.Join(web["D"].Op.Args(), " ") != "serve --https=443 --set-path=/docs off" || !strings.Contains(web["D"].Risk, "Funnel") {
@@ -168,7 +191,8 @@ func TestAccountActions(t *testing.T) {
 		t.Fatal("current account offers only reload")
 	}
 	other := byKey(Account(c, tailscale.Account{ID: "c3d4", Nickname: "Work", Login: "user@work.example", Tailnet: "work.example"}))
-	if strings.Join(other["w"].Op.Args(), " ") != "switch c3d4" || other["w"].Label != "Switch to Work" {
+	if strings.Join(other["w"].Op.Args(), " ") != "switch c3d4" || other["w"].Label != "Switch to Work" ||
+		other["w"].Kind != KindSwitch || other["w"].Subject != "c3d4" {
 		t.Fatalf("switch = %+v", other["w"])
 	}
 	if bad := byKey(Account(c, tailscale.Account{ID: "--bad"})); bad["w"].Disabled == "" {

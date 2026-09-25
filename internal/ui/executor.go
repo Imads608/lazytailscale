@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"time"
 
@@ -20,11 +21,14 @@ import (
 // Executor turns planned actions into running commands. It is the only place
 // processes are started on the user's behalf.
 type Executor struct {
-	Bin     string // tailscale binary
-	Runner  run.Runner
-	Elev    elevate.Elevator
-	HTTP    *http.Client
-	Dial    func(ctx context.Context, network, addr string) (net.Conn, error)
+	Bin    string // tailscale binary
+	Runner run.Runner
+	Elev   elevate.Elevator
+	HTTP   *http.Client
+	Dial   func(ctx context.Context, network, addr string) (net.Conn, error)
+	// Launch starts a detached process without waiting for it; nil uses a
+	// real detached child with stdio pointed at /dev/null.
+	Launch  func(argv []string) error
 	Timeout time.Duration // for background commands; zero means 30s
 }
 
@@ -51,7 +55,11 @@ func (x *Executor) argv(a actions.Action) []string {
 func (x *Executor) Describe(a actions.Action) (command, runsAs string) {
 	switch a.Mode {
 	case actions.Elevated:
-		return x.Elev.Display(a.Op), x.Elev.RunsAs()
+		command = x.Elev.Display(a.Op)
+		if a.StdinFile != "" {
+			command += " < " + run.Quote([]string{a.StdinFile})
+		}
+		return command, x.Elev.RunsAs()
 	case actions.Copy:
 		return "copy " + a.Text + " (OSC 52 clipboard)", "your terminal"
 	case actions.Probe:
@@ -81,8 +89,16 @@ func (x *Executor) Start(a actions.Action) tea.Cmd {
 			return x.Interactive(a)
 		}
 		return func() tea.Msg {
-			ctx, cancel := context.WithTimeout(context.Background(), x.timeout())
+			ctx, cancel := x.context(a)
 			defer cancel()
+			stdin, err := openStdin(a)
+			if err != nil {
+				return resultMsg{action: a, err: err}
+			}
+			if stdin != nil {
+				defer stdin.Close()
+				q.Stdin = stdin
+			}
 			out, errOut, err := x.Runner.Run(ctx, q)
 			if err != nil && elevate.NeedsAuth(errOut) {
 				if _, canPrompt := x.Elev.Interactive(a.Op); canPrompt {
@@ -95,13 +111,22 @@ func (x *Executor) Start(a actions.Action) tea.Cmd {
 		return tea.Batch(tea.SetClipboard(a.Text), result(resultMsg{action: a, note: "copied " + a.Text}))
 	case actions.Probe:
 		return func() tea.Msg { return x.probe(a) }
+	case actions.Launch:
+		argv := x.argv(a)
+		return func() tea.Msg {
+			launch := x.Launch
+			if launch == nil {
+				launch = startDetached
+			}
+			if err := launch(argv); err != nil {
+				return resultMsg{action: a, err: err}
+			}
+			return resultMsg{action: a, note: "opened " + argv[len(argv)-1]}
+		}
 	default:
 		argv := x.argv(a)
 		return func() tea.Msg {
-			ctx, cancel := context.Background(), context.CancelFunc(func() {})
-			if !a.Long {
-				ctx, cancel = context.WithTimeout(ctx, x.timeout())
-			}
+			ctx, cancel := x.context(a)
 			defer cancel()
 			out, errOut, err := x.Runner.Run(ctx, run.Command{Name: argv[0], Args: argv[1:]})
 			return resultMsg{action: a, stdout: out, stderr: errOut, err: err}
@@ -116,10 +141,20 @@ func (x *Executor) Interactive(a actions.Action) tea.Cmd {
 	if !ok {
 		return result(resultMsg{action: a, err: fmt.Errorf("elevation method %q cannot prompt for credentials", x.Elev.Method)})
 	}
+	stdin, err := openStdin(a)
+	if err != nil {
+		return result(resultMsg{action: a, err: err})
+	}
 	cmd := ic.Exec(context.Background())
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		if stdin != nil {
+			stdin.Close()
+		}
 		if err != nil {
 			err = &run.Error{Command: ic, Stderr: errOut.String(), Err: err}
 		}
@@ -161,6 +196,38 @@ func (x *Executor) probe(a actions.Action) resultMsg {
 		return resultMsg{action: a, err: errors.New(note)}
 	}
 	return resultMsg{action: a, note: note}
+}
+
+// openStdin opens the action's input file as the current user.
+func openStdin(a actions.Action) (*os.File, error) {
+	if a.StdinFile == "" {
+		return nil, nil
+	}
+	f, err := os.Open(a.StdinFile)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read %s: %w", a.StdinFile, err)
+	}
+	return f, nil
+}
+
+// context bounds an action by the executor timeout unless it is Long.
+func (x *Executor) context(a actions.Action) (context.Context, context.CancelFunc) {
+	if a.Long {
+		return context.WithCancel(context.Background())
+	}
+	return context.WithTimeout(context.Background(), x.timeout())
+}
+
+// startDetached starts argv in its own session with stdio on /dev/null and
+// reaps it in the background, so a foreground browser cannot block anything.
+func startDetached(argv []string) error {
+	cmd := exec.Command(argv[0], argv[1:]...)
+	detach(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go cmd.Wait()
+	return nil
 }
 
 func (x *Executor) timeout() time.Duration {

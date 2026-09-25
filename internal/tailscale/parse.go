@@ -15,6 +15,7 @@ import (
 type statusJSON struct {
 	Version        string
 	BackendState   string
+	AuthURL        string
 	Health         []string
 	MagicDNSSuffix string
 	CurrentTailnet *struct {
@@ -61,6 +62,7 @@ func ParseStatus(b []byte) (Snapshot, error) {
 	}
 	s := Snapshot{
 		Backend:  st.BackendState,
+		AuthURL:  st.AuthURL,
 		Version:  strings.SplitN(st.Version, "-", 2)[0],
 		Health:   st.Health,
 		MagicDNS: trimDot(st.MagicDNSSuffix),

@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // Command is a process invocation. Args never pass through a shell.
@@ -17,6 +19,8 @@ type Command struct {
 	Args []string
 	// Env entries are appended to the current environment.
 	Env []string
+	// Stdin, when set, is streamed to the process.
+	Stdin io.Reader
 }
 
 // String renders the command for display, quoting arguments that need it.
@@ -43,12 +47,21 @@ func (OS) Run(ctx context.Context, c Command) ([]byte, []byte, error) {
 	return out.Bytes(), errOut.Bytes(), err
 }
 
-// Exec builds an *exec.Cmd without starting it. Stdio is left unset.
+// WaitDelay bounds how long Wait keeps reading output after the process has
+// exited or been killed, so a grandchild holding the pipes cannot hang it.
+const WaitDelay = 2 * time.Second
+
+// Exec builds an *exec.Cmd without starting it. Stdout and stderr are left
+// unset; stdin is set only when Command.Stdin is.
 func (c Command) Exec(ctx context.Context) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, c.Name, c.Args...)
 	if len(c.Env) > 0 {
 		cmd.Env = append(os.Environ(), c.Env...)
 	}
+	if c.Stdin != nil {
+		cmd.Stdin = c.Stdin
+	}
+	cmd.WaitDelay = WaitDelay
 	return cmd
 }
 

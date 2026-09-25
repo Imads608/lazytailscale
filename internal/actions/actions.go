@@ -25,6 +25,7 @@ const (
 	Elevated             // an allowlisted privileged op
 	Copy                 // copies Text to the clipboard
 	Probe                // HTTP GET of URL, or TCP connect to Addr
+	Launch               // starts Argv detached without waiting, e.g. a browser
 )
 
 // Kind tells the UI how to interpret a result.
@@ -34,28 +35,32 @@ const (
 	KindPing     Kind = "ping"
 	KindNetcheck Kind = "netcheck"
 	KindAccounts Kind = "accounts"
+	KindSwitch   Kind = "switch" // Subject is the new account's profile ID
 )
 
 // Tailscale in Argv[0] stands for the configured tailscale binary.
 const Tailscale = "tailscale"
 
 type Action struct {
-	Label   string
-	Key     string // shortcut within the selection
-	Kind    Kind
-	Mode    Mode
-	Argv    []string // Run and Terminal
-	Op      ops.Op   // Elevated
-	Text    string   // Copy
-	URL     string   // Probe of a web route
-	Addr    string   // Probe of a TCP route, host:port
-	Effect  string
-	Risk    string
-	Confirm bool   // show the plan and require explicit confirmation
-	Refresh bool   // re-read state after success
-	Long    bool   // may legitimately run for a long time, so is never timed out
-	Subject string // key of the node the result belongs to
-	Input   *Input // ask for a value first, then build the real action
+	Label string
+	Key   string // shortcut within the selection
+	Kind  Kind
+	Mode  Mode
+	Argv  []string // Run, Terminal and Launch
+	Op    ops.Op   // Elevated
+	// StdinFile is opened by lazytailscale as the user and streamed to the
+	// command's stdin, so an elevated process never opens the path itself.
+	StdinFile string
+	Text      string // Copy
+	URL       string // Probe of a web route
+	Addr      string // Probe of a TCP route, host:port
+	Effect    string
+	Risk      string
+	Confirm   bool   // show the plan and require explicit confirmation
+	Refresh   bool   // re-read state after success
+	Long      bool   // may legitimately run for a long time, so is never timed out
+	Subject   string // key of the node the result belongs to
+	Input     *Input // ask for a value first, then build the real action
 	// Disabled explains why the action is unavailable; empty when available.
 	Disabled string
 }
@@ -90,15 +95,24 @@ func Self(c Context) []Action {
 	s := c.Snap
 	acts := []Action{{Label: "Netcheck", Key: "n", Kind: KindNetcheck, Mode: Run, Argv: []string{Tailscale, "netcheck"},
 		Effect: "Measures UDP reachability, NAT port mapping and latency to every DERP relay region."}}
-	if s.Running() {
+	switch s.Backend {
+	case "Running":
 		risk := "Takes this device off the tailnet: inbound SSH, Serve routes and Taildrop stop until you reconnect."
 		if c.OverTailnet {
 			risk += cutOff
 		}
 		acts = append(acts, elevated("Disconnect", "d", ops.Down(), "Runs `tailscale down`, keeping all settings.", risk))
-	} else {
+	case "Stopped":
 		acts = append(acts, elevated("Connect", "u", ops.Up(),
 			"Brings this device back onto the tailnet without changing any settings.", ""))
+	case "NeedsLogin":
+		// `tailscale up` would block waiting for a browser login, so offer the URL instead.
+		if s.AuthURL != "" {
+			acts = append(acts, Action{Label: "Open login URL", Key: "o", Mode: Launch, Argv: []string{opener(c.GOOS), s.AuthURL},
+				Effect: "Opens " + s.AuthURL + " in the default browser to log this device in."})
+		} else {
+			acts = append(acts, disabled("Log in", "o", "run `tailscale login` in a terminal to start a login"))
+		}
 	}
 	if ex, ok := s.ExitNode(); ok {
 		acts = append(acts, elevated("Stop using exit node", "x", ops.ClearExitNode(),
@@ -174,9 +188,13 @@ func sendFile(n tailscale.Node) Action {
 			if err != nil {
 				return Action{}, err
 			}
-			return Action{Label: label, Key: key, Mode: Run, Confirm: true, Long: true,
-				Argv:   []string{Tailscale, "file", "cp", path, target + ":"},
-				Effect: fmt.Sprintf("Sends %s (%s) to %s over Taildrop.", filepath.Base(path), Bytes(info.Size()), n.Name)}, nil
+			op, err := ops.SendFile(target, filepath.Base(path))
+			if err != nil {
+				return Action{}, err
+			}
+			return Action{Label: label, Key: key, Mode: Elevated, Op: op, StdinFile: path, Confirm: true, Long: true,
+				Effect: fmt.Sprintf("Sends %s (%s) to %s over Taildrop. lazytailscale reads the file as you and streams it; "+
+					"the privileged process never opens the path.", filepath.Base(path), Bytes(info.Size()), n.Name)}, nil
 		},
 	}}
 }
@@ -215,7 +233,7 @@ func Serve(c Context, r tailscale.ServeRoute) []Action {
 		acts = append(acts,
 			Action{Label: "Test route", Key: "t", Mode: Probe, URL: url,
 				Effect: "Requests " + url + " from this device through its tailnet address."},
-			Action{Label: "Open in browser", Key: "o", Mode: Run, Argv: []string{opener(c.GOOS), url},
+			Action{Label: "Open in browser", Key: "o", Mode: Launch, Argv: []string{opener(c.GOOS), url},
 				Effect: "Opens " + url + " in the default browser."},
 			Action{Label: "Copy URL", Key: "c", Mode: Copy, Text: url, Effect: "Copies " + url + " to the clipboard."},
 		)
@@ -258,8 +276,9 @@ func Account(c Context, a tailscale.Account) []Action {
 			if c.OverTailnet {
 				risk += cutOff
 			}
-			acts = append(acts, elevated("Switch to "+a.Label(), "w", op,
-				"Moves this device onto the "+a.Tailnet+" tailnet as "+a.Login+".", risk))
+			sw := elevated("Switch to "+a.Label(), "w", op, "Moves this device onto the "+a.Tailnet+" tailnet as "+a.Login+".", risk)
+			sw.Kind, sw.Subject = KindSwitch, a.ID
+			acts = append(acts, sw)
 		}
 	}
 	reload := LoadAccounts()
