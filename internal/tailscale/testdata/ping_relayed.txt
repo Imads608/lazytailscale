@@ -1,0 +1,3 @@
+pong from pixel (100.80.0.30) via DERP(sea) in 48ms
+pong from pixel (100.80.0.30) via DERP(sea) in 51ms
+direct connection not established

@@ -1,0 +1,340 @@
+// Package actions decides what can be done with each selection in the TUI and
+// describes every action precisely enough to preview it before it runs.
+package actions
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/Imads608/lazytailscale/internal/ops"
+	"github.com/Imads608/lazytailscale/internal/tailscale"
+)
+
+// Mode says how an action executes.
+type Mode int
+
+const (
+	Run      Mode = iota // background process; output is captured
+	Terminal             // hands the terminal to the process, e.g. ssh
+	Elevated             // an allowlisted privileged op
+	Copy                 // copies Text to the clipboard
+	Probe                // HTTP GET of URL, or TCP connect to Addr
+	Launch               // starts Argv detached without waiting, e.g. a browser
+)
+
+// Kind tells the UI how to interpret a result.
+type Kind string
+
+const (
+	KindPing     Kind = "ping"
+	KindNetcheck Kind = "netcheck"
+	KindAccounts Kind = "accounts"
+	KindSwitch   Kind = "switch" // Subject is the new account's profile ID
+)
+
+// Tailscale in Argv[0] stands for the configured tailscale binary.
+const Tailscale = "tailscale"
+
+type Action struct {
+	Label string
+	Key   string // shortcut within the selection
+	Kind  Kind
+	Mode  Mode
+	Argv  []string // Run, Terminal and Launch
+	Op    ops.Op   // Elevated
+	// StdinFile is opened by lazytailscale as the user and streamed to the
+	// command's stdin, so an elevated process never opens the path itself.
+	StdinFile string
+	Text      string // Copy
+	URL       string // Probe of a web route
+	Addr      string // Probe of a TCP route, host:port
+	Effect    string
+	Risk      string
+	Confirm   bool   // show the plan and require explicit confirmation
+	Refresh   bool   // re-read state after success
+	Long      bool   // may legitimately run for a long time, so is never timed out
+	Subject   string // key of the node the result belongs to
+	Input     *Input // ask for a value first, then build the real action
+	// Disabled explains why the action is unavailable; empty when available.
+	Disabled string
+}
+
+// Input asks for a value before the action can be planned.
+type Input struct {
+	Prompt, Placeholder string
+	Complete            func(value string) (Action, error)
+}
+
+// Context is what builders need beyond the selection itself.
+type Context struct {
+	Snap tailscale.Snapshot
+	// OverTailnet is true when this session itself arrives over Tailscale, so
+	// disconnecting would cut the user off.
+	OverTailnet bool
+	GOOS        string
+}
+
+const cutOff = " This session is connected over Tailscale and will be cut off."
+
+func elevated(label, key string, op ops.Op, effect, risk string) Action {
+	return Action{Label: label, Key: key, Mode: Elevated, Op: op, Effect: effect, Risk: risk, Confirm: true, Refresh: true}
+}
+
+func disabled(label, key, reason string) Action {
+	return Action{Label: label, Key: key, Disabled: reason}
+}
+
+// Self lists actions for this device.
+func Self(c Context) []Action {
+	s := c.Snap
+	acts := []Action{{Label: "Netcheck", Key: "n", Kind: KindNetcheck, Mode: Run, Argv: []string{Tailscale, "netcheck"},
+		Effect: "Measures UDP reachability, NAT port mapping and latency to every DERP relay region."}}
+	switch s.Backend {
+	case "Running":
+		risk := "Takes this device off the tailnet: inbound SSH, Serve routes and Taildrop stop until you reconnect."
+		if c.OverTailnet {
+			risk += cutOff
+		}
+		acts = append(acts, elevated("Disconnect", "d", ops.Down(), "Runs `tailscale down`, keeping all settings.", risk))
+	case "Stopped":
+		acts = append(acts, elevated("Connect", "u", ops.Up(),
+			"Brings this device back onto the tailnet without changing any settings.", ""))
+	case "NeedsLogin":
+		// `tailscale up` would block waiting for a browser login, so offer the URL instead.
+		if s.AuthURL != "" {
+			acts = append(acts, Action{Label: "Open login URL", Key: "o", Mode: Launch, Argv: []string{opener(c.GOOS), s.AuthURL},
+				Effect: "Opens " + s.AuthURL + " in the default browser to log this device in."})
+		} else {
+			acts = append(acts, disabled("Log in", "o", "run `tailscale login` in a terminal to start a login"))
+		}
+	}
+	if ex, ok := s.ExitNode(); ok {
+		a := elevated("Stop using exit node", "x", ops.ClearExitNode(),
+			"Stops routing internet traffic through "+ex.Name+".", "")
+		a.Subject = ex.Key()
+		acts = append(acts, a)
+	}
+	acts = append(acts, copyAddr(s.Self)...)
+	return acts
+}
+
+func copyAddr(n tailscale.Node) []Action {
+	var acts []Action
+	if a := n.Address(); a != "" {
+		acts = append(acts, Action{Label: "Copy IP", Key: "c", Mode: Copy, Text: a, Effect: "Copies " + a + " to the clipboard."})
+	}
+	if n.DNSName != "" {
+		acts = append(acts, Action{Label: "Copy DNS name", Key: "C", Mode: Copy, Text: n.DNSName,
+			Effect: "Copies " + n.DNSName + " to the clipboard."})
+	}
+	return acts
+}
+
+// Peer lists actions for another node.
+func Peer(c Context, n tailscale.Node) []Action {
+	addr := n.Address()
+	acts := []Action{
+		{Label: "Ping", Key: "p", Kind: KindPing, Mode: Run, Subject: n.Key(),
+			Argv:   []string{Tailscale, "ping", "--c", "5", "--timeout", "3s", addr},
+			Effect: "Pings " + n.Name + " at the Tailscale layer and reports whether the path is direct or relayed."},
+		{Label: "SSH", Key: "s", Mode: Terminal, Argv: []string{"ssh", n.Host()},
+			Effect: "Opens an SSH session in this terminal; lazytailscale resumes when it exits."},
+		sendFile(n),
+	}
+	acts = append(acts, copyAddr(n)...)
+	switch {
+	case n.ExitNode:
+		a := elevated("Stop using as exit node", "x", ops.ClearExitNode(),
+			"Stops routing internet traffic through "+n.Name+".", "")
+		a.Subject = n.Key()
+		acts = append(acts, a)
+	case n.ExitNodeOption:
+		if op, err := ops.SetExitNode(addr); err != nil {
+			acts = append(acts, disabled("Use as exit node", "e", err.Error()))
+		} else {
+			risk := "Routes all internet traffic from this device through " + n.Name +
+				". Local network access is blocked unless exit-node LAN access is allowed."
+			if !n.Online {
+				risk += " " + n.Name + " is offline, so internet access will fail until it returns."
+			}
+			a := elevated("Use as exit node", "e", op, "Sets "+n.Name+" as this device's exit node.", risk)
+			a.Subject = n.Key()
+			acts = append(acts, a)
+		}
+	}
+	return acts
+}
+
+func sendFile(n tailscale.Node) Action {
+	const label, key = "Send file (Taildrop)", "f"
+	if !n.TaildropOK {
+		reason := n.NoTaildrop
+		if !n.Online {
+			reason = "peer is offline"
+		} else if reason == "" {
+			reason = "not a Taildrop target"
+		}
+		return disabled(label, key, reason)
+	}
+	target := n.IPv4
+	if target == "" {
+		target = n.DNSName
+	}
+	return Action{Label: label, Key: key, Input: &Input{
+		Prompt:      "File to send to " + n.Name,
+		Placeholder: "~/path/to/file",
+		Complete: func(value string) (Action, error) {
+			path, info, err := regularFile(value)
+			if err != nil {
+				return Action{}, err
+			}
+			op, err := ops.SendFile(target, filepath.Base(path))
+			if err != nil {
+				return Action{}, err
+			}
+			return Action{Label: label, Key: key, Mode: Elevated, Op: op, StdinFile: path, Confirm: true, Long: true,
+				Effect: fmt.Sprintf("Sends %s (%s) to %s over Taildrop. lazytailscale reads the file as you and streams it; "+
+					"the privileged process never opens the path.", filepath.Base(path), Bytes(info.Size()), n.Name)}, nil
+		},
+	}}
+}
+
+func regularFile(value string) (string, os.FileInfo, error) {
+	p := strings.TrimSpace(value)
+	if p == "" {
+		return "", nil, errors.New("enter a file path")
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", nil, err
+		}
+		p = filepath.Join(home, strings.TrimPrefix(p, "~"))
+	}
+	p, err := filepath.Abs(p)
+	if err != nil {
+		return "", nil, err
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return "", nil, fmt.Errorf("cannot read %s", p)
+	}
+	if !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("%s is not a regular file", p)
+	}
+	return p, info, nil
+}
+
+// Serve lists actions for one Serve route on this device.
+func Serve(c Context, r tailscale.ServeRoute) []Action {
+	var acts []Action
+	if r.Web() {
+		url := r.URL()
+		acts = append(acts,
+			Action{Label: "Test route", Key: "t", Mode: Probe, URL: url,
+				Effect: "Requests " + url + " from this device through its tailnet address."},
+			Action{Label: "Open in browser", Key: "o", Mode: Launch, Argv: []string{opener(c.GOOS), url},
+				Effect: "Opens " + url + " in the default browser."},
+			Action{Label: "Copy URL", Key: "c", Mode: Copy, Text: url, Effect: "Copies " + url + " to the clipboard."},
+		)
+	} else if a := c.Snap.Self.Address(); a != "" {
+		addr := net.JoinHostPort(a, strconv.Itoa(r.Port))
+		acts = append(acts, Action{Label: "Test route", Key: "t", Mode: Probe, Addr: addr,
+			Effect: "Opens a TCP connection to " + addr + " from this device."})
+	}
+	op, err := ops.ServeOff(r.Proto, r.Port, r.Path)
+	if err != nil {
+		return append(acts, disabled("Disable route", "D", err.Error()))
+	}
+	where := "this route"
+	if url := r.URL(); url != "" {
+		where = url
+	} else if r.Host != "" {
+		where = net.JoinHostPort(r.Host, strconv.Itoa(r.Port))
+	}
+	risk := "Devices using " + where + " lose access until the route is re-added."
+	if r.Funnel {
+		risk += " It is also public via Funnel."
+	}
+	return append(acts, elevated("Disable route", "D", op,
+		fmt.Sprintf("Stops serving %s port %d → %s.", r.Proto, r.Port, r.Target), risk))
+}
+
+// LoadAccounts lists every login profile, which needs elevation unless the
+// user is a Tailscale operator.
+func LoadAccounts() Action {
+	return Action{Label: "Load accounts", Key: "L", Kind: KindAccounts, Mode: Elevated, Op: ops.ListAccounts(), Confirm: true,
+		Effect: "Lists every Tailscale account logged in on this device. Changes nothing."}
+}
+
+// Account lists actions for a login profile.
+func Account(c Context, a tailscale.Account) []Action {
+	var acts []Action
+	if !a.Selected {
+		if op, err := ops.SwitchAccount(a.ID); err != nil {
+			acts = append(acts, disabled("Switch to "+a.Label(), "w", err.Error()))
+		} else {
+			risk := "Peers on " + c.Snap.Tailnet + " can no longer reach this device until you switch back."
+			if c.OverTailnet {
+				risk += cutOff
+			}
+			sw := elevated("Switch to "+a.Label(), "w", op, "Moves this device onto the "+a.Tailnet+" tailnet as "+a.Login+".", risk)
+			sw.Kind, sw.Subject = KindSwitch, a.ID
+			acts = append(acts, sw)
+		}
+	}
+	reload := LoadAccounts()
+	reload.Label = "Reload accounts"
+	return append(acts, reload)
+}
+
+func opener(goos string) string {
+	if goos == "darwin" {
+		return "open"
+	}
+	return "xdg-open"
+}
+
+var tailnetRanges = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
+}
+
+// OverTailnet reports whether $SSH_CONNECTION shows a client on a Tailscale address.
+func OverTailnet(sshConnection string) bool {
+	f := strings.Fields(sshConnection)
+	if len(f) == 0 {
+		return false
+	}
+	ip, err := netip.ParseAddr(f[0])
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	for _, p := range tailnetRanges {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// Bytes formats a byte count for display.
+func Bytes(n int64) string {
+	switch {
+	case n >= 1e9:
+		return fmt.Sprintf("%.1f GB", float64(n)/1e9)
+	case n >= 1e6:
+		return fmt.Sprintf("%.1f MB", float64(n)/1e6)
+	case n >= 1e3:
+		return fmt.Sprintf("%.1f KB", float64(n)/1e3)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
