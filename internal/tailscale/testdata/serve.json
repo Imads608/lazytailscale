@@ -2,7 +2,8 @@
   "TCP": {
     "443": {"HTTPS": true},
     "80": {"HTTP": true},
-    "5432": {"TCPForward": "127.0.0.1:5432"}
+    "5432": {"TCPForward": "127.0.0.1:5432"},
+    "8443": {"TCPForward": "127.0.0.1:8443"}
   },
   "Web": {
     "desktop.tail1234.ts.net:443": {
@@ -15,5 +16,8 @@
       "Handlers": {"/": {"Text": "hello"}}
     }
   },
-  "AllowFunnel": {"desktop.tail1234.ts.net:443": true}
+  "AllowFunnel": {
+    "desktop.tail1234.ts.net:443": true,
+    "desktop.tail1234.ts.net:8443": true
+  }
 }

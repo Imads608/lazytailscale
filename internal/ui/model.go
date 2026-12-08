@@ -5,6 +5,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -68,6 +69,15 @@ const (
 	popHelp
 )
 
+type planRef struct {
+	panel       panel
+	itemKey     string
+	actionKey   string
+	inputValue  string
+	snapLogin   string
+	snapTailnet string
+}
+
 type popup struct {
 	kind     popKind
 	title    string
@@ -75,6 +85,7 @@ type popup struct {
 	cursor   int
 	notice   string
 	plan     actions.Action
+	ref      planRef
 	input    textinput.Model
 	spec     *actions.Input
 	inputErr string
@@ -96,11 +107,12 @@ type Model struct {
 	cfg  Config
 	w, h int
 
-	snap     tailscale.Snapshot
-	loaded   bool
-	snapErr  string
-	fetching bool
-	gen      int
+	snap           tailscale.Snapshot
+	loaded         bool
+	snapErr        string
+	fetching       bool
+	refreshPending bool
+	gen            int
 
 	netcheck       *tailscale.Netcheck
 	pings          map[string]tailscale.Ping
@@ -160,6 +172,16 @@ func (m *Model) fetch() tea.Cmd {
 	}
 }
 
+// requestRefresh starts a snapshot immediately, or queues one trailing fetch
+// when another snapshot is already in flight.
+func (m *Model) requestRefresh() tea.Cmd {
+	if m.fetching {
+		m.refreshPending = true
+		return nil
+	}
+	return m.fetch()
+}
+
 func (m *Model) quietAccounts() tea.Cmd {
 	src := m.cfg.Source
 	return func() tea.Msg {
@@ -191,6 +213,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err == nil {
 			m.accounts, m.accountsLoaded = msg.accounts, true
 			m.resync()
+			m.reconcilePopup()
 		}
 	case resultMsg:
 		return m, m.onResult(msg)
@@ -208,14 +231,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *Model) onSnapshot(msg snapshotMsg) tea.Cmd {
 	m.fetching = false
 	m.gen++
-	gen := m.gen
-	tick := tea.Tick(m.cfg.Interval, func(time.Time) tea.Msg { return tickMsg{gen: gen} })
+	next := func() tea.Cmd {
+		if m.refreshPending {
+			m.refreshPending = false
+			return m.fetch()
+		}
+		gen := m.gen
+		return tea.Tick(m.cfg.Interval, func(time.Time) tea.Msg { return tickMsg{gen: gen} })
+	}
 	if msg.err != nil {
 		if e := msg.err.Error(); e != m.snapErr {
 			m.snapErr = e
 			m.addLog(eFail, "cannot read Tailscale state: "+e)
 		}
-		return tick
+		return next()
 	}
 	if m.snapErr != "" {
 		m.addLog(eOK, "reading Tailscale state again")
@@ -223,7 +252,8 @@ func (m *Model) onSnapshot(msg snapshotMsg) tea.Cmd {
 	m.snapErr = ""
 	m.snap, m.loaded = msg.snap, true
 	m.resync()
-	return tick
+	m.reconcilePopup()
+	return next()
 }
 
 func (m *Model) onResult(msg resultMsg) tea.Cmd {
@@ -268,6 +298,7 @@ func (m *Model) onResult(msg resultMsg) tea.Cmd {
 		}
 		m.accounts, m.accountsLoaded = accts, true
 		m.resync()
+		m.reconcilePopup()
 		m.addLog(eOK, fmt.Sprintf("loaded %d accounts", len(accts)))
 	case actions.KindSwitch:
 		if msg.err != nil {
@@ -278,6 +309,7 @@ func (m *Model) onResult(msg resultMsg) tea.Cmd {
 			m.accounts[i].Selected = m.accounts[i].ID == a.Subject
 		}
 		m.resync()
+		m.reconcilePopup()
 		m.addLog(eOK, a.Label+": done")
 	default:
 		if msg.err != nil {
@@ -294,7 +326,7 @@ func (m *Model) onResult(msg resultMsg) tea.Cmd {
 		}
 	}
 	if a.Refresh {
-		return m.fetch()
+		return m.requestRefresh()
 	}
 	return nil
 }
@@ -504,6 +536,10 @@ func (m *Model) onKey(msg tea.KeyPressMsg) tea.Cmd {
 		m.move(1 << 20)
 	case "r":
 		if m.fetching {
+			if !m.refreshPending {
+				m.refreshPending = true
+				m.addLog(eInfo, "refreshing")
+			}
 			return nil
 		}
 		m.addLog(eInfo, "refreshing")
@@ -523,17 +559,191 @@ func (m *Model) onKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "enter", "space", " ":
 		name, acts := m.selection()
 		if len(acts) > 0 {
-			m.pop = &popup{kind: popMenu, title: "Actions · " + name, acts: acts}
+			m.pop = &popup{kind: popMenu, title: "Actions · " + name, acts: acts, ref: m.currentRef("")}
 		}
 	default:
 		_, acts := m.selection()
 		for _, a := range acts {
 			if a.Key == k {
-				return m.trigger(a, nil)
+				return m.trigger(a, nil, m.currentRef(a.Key))
 			}
 		}
 	}
 	return nil
+}
+
+func (m *Model) currentRef(actionKey string) planRef {
+	return planRef{
+		panel:       m.focus,
+		itemKey:     m.selKey[m.focus],
+		actionKey:   actionKey,
+		snapLogin:   m.snap.Login,
+		snapTailnet: m.snap.Tailnet,
+	}
+}
+
+func (m *Model) actionsFor(p panel, itemKey string) (string, []actions.Action, bool) {
+	if !m.loaded {
+		return "", nil, false
+	}
+	switch p {
+	case pStatus:
+		if itemKey != "self" {
+			return "", nil, false
+		}
+		return m.snap.Self.Name, actions.Self(m.actx()), true
+	case pPeers:
+		for _, peer := range m.snap.Peers {
+			if peer.Key() == itemKey {
+				return peer.Name, actions.Peer(m.actx(), peer), true
+			}
+		}
+	case pServe:
+		for _, r := range m.snap.Serve {
+			if r.Key() == itemKey {
+				return fmt.Sprintf(":%d%s", r.Port, r.Path), actions.Serve(m.actx(), r), true
+			}
+		}
+	case pAccounts:
+		items := m.accountItems()
+		if !m.accountsLoaded {
+			if len(items) == 0 {
+				if itemKey == "" {
+					return "", []actions.Action{actions.LoadAccounts()}, true
+				}
+				return "", nil, false
+			}
+			if items[0].ID+"|"+items[0].Login == itemKey {
+				return items[0].Login, []actions.Action{actions.LoadAccounts()}, true
+			}
+			return "", nil, false
+		}
+		for _, a := range items {
+			if a.ID+"|"+a.Login == itemKey {
+				return a.Label(), actions.Account(m.actx(), a), true
+			}
+		}
+	}
+	return "", nil, false
+}
+
+func (m *Model) lookupAction(ref planRef) (actions.Action, bool) {
+	_, acts, ok := m.actionsFor(ref.panel, ref.itemKey)
+	if !ok {
+		return actions.Action{}, false
+	}
+	for _, a := range acts {
+		if a.Key == ref.actionKey {
+			return a, true
+		}
+	}
+	return actions.Action{}, false
+}
+
+func (m *Model) planStillValid(p *popup) bool {
+	if p.ref.snapLogin != m.snap.Login || p.ref.snapTailnet != m.snap.Tailnet {
+		return false
+	}
+	a, ok := m.lookupAction(p.ref)
+	if !ok || a.Disabled != "" {
+		return false
+	}
+	if p.ref.inputValue != "" {
+		if a.Input == nil {
+			return false
+		}
+		var err error
+		a, err = a.Input.Complete(p.ref.inputValue)
+		if err != nil {
+			return false
+		}
+	}
+	return samePlan(p.plan, a)
+}
+
+func samePlan(a, b actions.Action) bool {
+	return a.Label == b.Label &&
+		a.Key == b.Key &&
+		a.Kind == b.Kind &&
+		a.Mode == b.Mode &&
+		a.Subject == b.Subject &&
+		a.Op.Name() == b.Op.Name() &&
+		slices.Equal(a.Op.Args(), b.Op.Args()) &&
+		slices.Equal(a.Argv, b.Argv) &&
+		a.StdinFile == b.StdinFile &&
+		a.Text == b.Text &&
+		a.URL == b.URL &&
+		a.Addr == b.Addr &&
+		a.Effect == b.Effect &&
+		a.Risk == b.Risk &&
+		a.Confirm == b.Confirm &&
+		a.Refresh == b.Refresh &&
+		a.Long == b.Long &&
+		a.Disabled == b.Disabled
+}
+
+func (m *Model) refreshMenu(menu *popup) bool {
+	name, acts, ok := m.actionsFor(menu.ref.panel, menu.ref.itemKey)
+	if !ok || len(acts) == 0 {
+		return false
+	}
+	var selKey string
+	if menu.cursor >= 0 && menu.cursor < len(menu.acts) {
+		selKey = menu.acts[menu.cursor].Key
+	}
+	menu.title = "Actions · " + name
+	menu.acts = acts
+	menu.ref.snapLogin, menu.ref.snapTailnet = m.snap.Login, m.snap.Tailnet
+	if selKey != "" {
+		for i, a := range acts {
+			if a.Key == selKey {
+				menu.cursor = i
+				return true
+			}
+		}
+	}
+	menu.cursor = max(0, min(menu.cursor, len(acts)-1))
+	return true
+}
+
+func (m *Model) cancelPlan(p *popup) {
+	m.pop = nil
+	m.addLog(eInfo, fmt.Sprintf("cancelled %s plan: Tailscale state changed", p.plan.Label))
+}
+
+// reconcilePopup keeps open popups aligned with newly arrived state and
+// cancels any plan whose preconditions, target, or effect changed.
+func (m *Model) reconcilePopup() {
+	p := m.pop
+	if p == nil {
+		return
+	}
+	switch p.kind {
+	case popMenu:
+		if !m.refreshMenu(p) {
+			m.pop = nil
+			m.addLog(eInfo, "closed actions menu: selection no longer exists")
+		}
+	case popInput:
+		a, ok := m.lookupAction(p.ref)
+		if !ok || a.Disabled != "" || a.Input == nil {
+			m.pop = nil
+			m.addLog(eInfo, fmt.Sprintf("cancelled %s: Tailscale state changed", p.title))
+			return
+		}
+		p.spec = a.Input
+		if p.back != nil && !m.refreshMenu(p.back) {
+			p.back = nil
+		}
+	case popPlan:
+		if !m.planStillValid(p) {
+			m.cancelPlan(p)
+			return
+		}
+		if p.back != nil && !m.refreshMenu(p.back) {
+			p.back = nil
+		}
+	}
 }
 
 func (m *Model) filterKey(msg tea.KeyPressMsg) tea.Cmd {
@@ -570,7 +780,7 @@ func (m *Model) routeToInput(msg tea.Msg) tea.Cmd {
 }
 
 // trigger decides whether an action needs input, a plan, or can start now.
-func (m *Model) trigger(a actions.Action, back *popup) tea.Cmd {
+func (m *Model) trigger(a actions.Action, back *popup, ref planRef) tea.Cmd {
 	switch {
 	case a.Disabled != "":
 		if back != nil {
@@ -583,10 +793,10 @@ func (m *Model) trigger(a actions.Action, back *popup) tea.Cmd {
 	case a.Input != nil:
 		in := newInput("> ", a.Input.Placeholder)
 		in.SetWidth(max(10, min(m.w-12, 64)))
-		m.pop = &popup{kind: popInput, title: a.Label, spec: a.Input, input: in, back: back}
+		m.pop = &popup{kind: popInput, title: a.Label, spec: a.Input, input: in, ref: ref, back: back}
 		return m.pop.input.Focus()
 	case a.Confirm:
-		m.pop = &popup{kind: popPlan, plan: a, back: back}
+		m.pop = &popup{kind: popPlan, plan: a, ref: ref, back: back}
 		return nil
 	default:
 		m.pop = nil
@@ -617,20 +827,31 @@ func (m *Model) popupKey(msg tea.KeyPressMsg) tea.Cmd {
 		case "k", "up":
 			p.cursor, p.notice = max(p.cursor-1, 0), ""
 		case "enter", "space", " ", "l", "right":
-			return m.trigger(p.acts[p.cursor], p)
+			a := p.acts[p.cursor]
+			ref := p.ref
+			ref.actionKey = a.Key
+			ref.snapLogin, ref.snapTailnet = m.snap.Login, m.snap.Tailnet
+			return m.trigger(a, p, ref)
 		case "esc", "q", "h", "left":
 			m.pop = nil
 		default:
 			for i, a := range p.acts {
 				if a.Key == k {
 					p.cursor = i
-					return m.trigger(a, p)
+					ref := p.ref
+					ref.actionKey = a.Key
+					ref.snapLogin, ref.snapTailnet = m.snap.Login, m.snap.Tailnet
+					return m.trigger(a, p, ref)
 				}
 			}
 		}
 	case popPlan:
 		switch k {
 		case "y", "Y":
+			if !m.planStillValid(p) {
+				m.cancelPlan(p)
+				return nil
+			}
 			a := p.plan
 			m.pop = nil
 			return m.start(a)
@@ -642,12 +863,16 @@ func (m *Model) popupKey(msg tea.KeyPressMsg) tea.Cmd {
 		case "esc":
 			m.pop = p.back
 		case "enter":
-			a, err := p.spec.Complete(p.input.Value())
+			val := p.input.Value()
+			a, err := p.spec.Complete(val)
 			if err != nil {
 				p.inputErr = err.Error()
 				return nil
 			}
-			return m.trigger(a, p.back)
+			ref := p.ref
+			ref.inputValue = val
+			ref.snapLogin, ref.snapTailnet = m.snap.Login, m.snap.Tailnet
+			return m.trigger(a, p.back, ref)
 		default:
 			var cmd tea.Cmd
 			p.input, cmd = p.input.Update(msg)

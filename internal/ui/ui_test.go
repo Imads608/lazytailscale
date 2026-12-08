@@ -568,3 +568,158 @@ func TestHelpPopup(t *testing.T) {
 		t.Fatal("esc closes help")
 	}
 }
+
+func TestPostMutationRefreshQueuesWhenFetchInFlight(t *testing.T) {
+	h := newHarness(t)
+	h.runner.resp["sudo -n -- /usr/bin/tailscale down"] = response{}
+	// Simulate a periodic snapshot already in flight when the mutation finishes.
+	inFlight := h.m.fetch()
+	if inFlight == nil || !h.m.fetching {
+		t.Fatal("expected fetch in flight")
+	}
+	readsBefore := h.src.reads
+	h.press("1", "d", "y")
+	if !h.m.refreshPending {
+		t.Fatal("Refresh action completing mid-fetch must queue a trailing refresh")
+	}
+	if h.src.reads != readsBefore {
+		t.Fatalf("expected no overlapping fetch, got %d reads", h.src.reads-readsBefore)
+	}
+	// Deliver the pre-mutation snapshot; the trailing refresh must run next.
+	s := fixtureSnapshot(t)
+	s.Backend = "Stopped"
+	h.src.snap = s
+	h.drive(inFlight)
+	if h.m.refreshPending || h.m.fetching {
+		t.Fatalf("expected trailing fetch to settle, pending=%v fetching=%v", h.m.refreshPending, h.m.fetching)
+	}
+	if h.src.reads != readsBefore+2 {
+		t.Fatalf("reads = %d, want %d (in-flight + trailing)", h.src.reads, readsBefore+2)
+	}
+	if h.m.snap.Backend != "Stopped" {
+		t.Fatalf("backend = %q, want Stopped from trailing refresh", h.m.snap.Backend)
+	}
+}
+
+func TestOpenPlanCancelledWhenStateChanges(t *testing.T) {
+	t.Run("exit node changed externally", func(t *testing.T) {
+		h := newHarness(t)
+		h.press("1", "x")
+		if h.m.pop == nil || h.m.pop.kind != popPlan || !strings.Contains(h.screen(), "exit-ca") {
+			t.Fatalf("expected clear exit-node plan:\n%s", h.screen())
+		}
+		s := fixtureSnapshot(t)
+		for i := range s.Peers {
+			s.Peers[i].ExitNode = s.Peers[i].Name == "raspberrypi"
+		}
+		h.m.Update(snapshotMsg{snap: s})
+		if h.m.pop != nil {
+			t.Fatal("plan must be cancelled when the active exit node changes")
+		}
+		if !strings.Contains(h.logText(), "cancelled Stop using exit node plan") {
+			t.Fatalf("log = %s", h.logText())
+		}
+		h.press("y")
+		if len(h.runner.calls) != 0 {
+			t.Fatalf("cancelled plan must not run on y, calls=%v", h.runner.calls)
+		}
+	})
+
+	t.Run("serve route changed externally", func(t *testing.T) {
+		h := newHarness(t)
+		h.press("3", "j", "D") // :443/
+		if h.m.pop == nil || h.m.pop.kind != popPlan {
+			t.Fatal("expected disable route plan")
+		}
+		s := fixtureSnapshot(t)
+		s.Serve[1].Target = "http://127.0.0.1:9000"
+		h.m.Update(snapshotMsg{snap: s})
+		if h.m.pop != nil {
+			t.Fatal("plan must be cancelled when the Serve route target changes")
+		}
+		h.press("y")
+		if len(h.runner.calls) != 0 {
+			t.Fatalf("cancelled plan must not run on y, calls=%v", h.runner.calls)
+		}
+	})
+
+	t.Run("routine refresh keeps unchanged plan open", func(t *testing.T) {
+		h := newHarness(t)
+		h.runner.resp["sudo -n -- /usr/bin/tailscale down"] = response{}
+		h.press("1", "d")
+		s := fixtureSnapshot(t)
+		s.Peers[0].RxBytes += 1024
+		s.TakenAt = now.Add(3 * time.Second)
+		h.m.Update(snapshotMsg{snap: s})
+		if h.m.pop == nil || h.m.pop.kind != popPlan {
+			t.Fatal("unchanged snapshot should not disrupt an open plan")
+		}
+		h.press("y")
+		if len(h.runner.calls) != 1 {
+			t.Fatalf("expected plan to execute on y, calls=%v", h.runner.calls)
+		}
+	})
+}
+
+func TestDescribeAndLogUseConfiguredTailscaleBinary(t *testing.T) {
+	const customBin = "/opt/tailscale/bin/tailscale"
+	h := newHarness(t)
+	h.m.cfg.Exec.Bin = customBin
+	h.m.cfg.Exec.Elev.Bin = customBin
+	h.runner.resp[customBin+" ping --c 5 --timeout 3s 100.80.0.20"] = response{out: string(readFixture(t, "ping_direct.txt"))}
+	h.runner.resp[customBin+" netcheck"] = response{out: string(readFixture(t, "netcheck.txt"))}
+
+	h.selectPeer("raspberrypi")
+	h.press("p")
+	h.press("1", "n")
+
+	log := h.logText()
+	for _, want := range []string{
+		"$ " + customBin + " ping --c 5 --timeout 3s 100.80.0.20",
+		"$ " + customBin + " netcheck",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("log missing %q:\n%s", want, log)
+		}
+	}
+	if strings.Contains(log, "$ tailscale ") {
+		t.Errorf("log leaked unsubstituted tailscale placeholder:\n%s", log)
+	}
+}
+
+func TestNoEmojiCapableGlyphs(t *testing.T) {
+	h := newHarness(t)
+	h.runner.resp["/usr/bin/tailscale ping --c 5 --timeout 3s 100.80.0.20"] = response{out: string(readFixture(t, "ping_direct.txt"))}
+	h.runner.resp["sudo -n -- /usr/bin/tailscale down"] = response{errOut: "backend error\n", err: errors.New("exit status 1")}
+
+	h.src.snap.Health = nil
+	h.selectPeer("raspberrypi")
+	h.press("p")
+	h.press("1", "d", "y")
+
+	out := h.m.render()
+	assertDims(t, out, 120, 34)
+	stripped := ansi.Strip(out)
+	if strings.ContainsAny(stripped, "✔✖") {
+		t.Fatalf("screen contains emoji-capable glyph:\n%s", stripped)
+	}
+	for _, want := range []string{"✓ no health warnings", "✓ user@example.com", "✓ ping raspberrypi:", "✗ Disconnect:"} {
+		if !strings.Contains(stripped, want) {
+			t.Fatalf("expected %q in screen:\n%s", want, stripped)
+		}
+	}
+}
+
+func TestTCPFunnelRouteShowsExposureAndWarning(t *testing.T) {
+	h := newHarness(t)
+	h.press("3", "G") // :8443 tcp funnel
+	out := h.screen()
+	if !strings.Contains(out, "desktop.tail1234.ts.net") || !strings.Contains(out, "on · reachable from the public internet") {
+		t.Fatalf("TCP funnel details missing public exposure:\n%s", out)
+	}
+	h.press("D")
+	plan := h.screen()
+	if h.m.pop == nil || h.m.pop.kind != popPlan || !strings.Contains(plan, "public via Funnel") {
+		t.Fatalf("TCP funnel disable plan missing public warning:\n%s", plan)
+	}
+}

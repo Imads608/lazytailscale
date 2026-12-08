@@ -182,7 +182,8 @@ func ParseServe(b []byte) ([]ServeRoute, error) {
 		if tcp.TerminateTLS != "" {
 			proto = "tls-terminated-tcp"
 		}
-		routes = append(routes, ServeRoute{Proto: proto, Port: port, Target: tcp.TCPForward})
+		host, funnel := tcpFunnel(sc.AllowFunnel, portStr, tcp.TerminateTLS)
+		routes = append(routes, ServeRoute{Proto: proto, Host: host, Port: port, Target: tcp.TCPForward, Funnel: funnel})
 	}
 	sort.Slice(routes, func(i, j int) bool {
 		if routes[i].Port != routes[j].Port {
@@ -191,6 +192,40 @@ func ParseServe(b []byte) ([]ServeRoute, error) {
 		return routes[i].Path < routes[j].Path
 	})
 	return routes, nil
+}
+
+// tcpFunnel resolves the host and Funnel exposure for a TCP Serve port from
+// AllowFunnel (which is keyed by host:port).
+func tcpFunnel(allowFunnel map[string]bool, portStr, terminateTLS string) (host string, funnel bool) {
+	preferred := trimDot(terminateTLS)
+	if preferred != "" {
+		if allowed, ok := allowFunnel[net.JoinHostPort(preferred, portStr)]; ok {
+			return preferred, allowed
+		}
+	}
+	keys := make([]string, 0, len(allowFunnel))
+	for k := range allowFunnel {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var anyHost string
+	for _, hostPort := range keys {
+		h, p, err := net.SplitHostPort(hostPort)
+		if err != nil || p != portStr {
+			continue
+		}
+		h = trimDot(h)
+		if allowFunnel[hostPort] {
+			return h, true
+		}
+		if anyHost == "" {
+			anyHost = h
+		}
+	}
+	if preferred != "" {
+		return preferred, false
+	}
+	return anyHost, false
 }
 
 // ParseAccounts parses `tailscale switch --list --json`.

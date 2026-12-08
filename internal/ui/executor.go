@@ -45,7 +45,7 @@ type needsAuthMsg struct{ action actions.Action }
 
 func (x *Executor) argv(a actions.Action) []string {
 	argv := append([]string(nil), a.Argv...)
-	if len(argv) > 0 && argv[0] == actions.Tailscale {
+	if len(argv) > 0 && argv[0] == actions.Tailscale && x.Bin != "" {
 		argv[0] = x.Bin
 	}
 	return argv
@@ -68,7 +68,7 @@ func (x *Executor) Describe(a actions.Action) (command, runsAs string) {
 		}
 		return "TCP connect " + a.Addr, "you"
 	default:
-		return run.Quote(a.Argv), "you"
+		return run.Quote(x.argv(a)), "you"
 	}
 }
 

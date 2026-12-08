@@ -109,7 +109,7 @@ func (m *Model) statusPanel(w, h int) string {
 	case !m.loaded && m.snapErr == "":
 		lines = []string{stDim.Render("reading tailscale status…")}
 	case !m.loaded:
-		lines = []string{stFail.Render("✖ tailscaled unreachable")}
+		lines = []string{stFail.Render("✗ tailscaled unreachable")}
 		lines = append(lines, wrap(stDim.Render(m.snapErr), iw)...)
 	default:
 		plain := fmt.Sprintf("● %s  %s", s.Backend, s.Self.Name)
@@ -122,10 +122,10 @@ func (m *Model) statusPanel(w, h int) string {
 		if ex, ok := s.ExitNode(); ok {
 			exit = ex.Name
 		}
-		health := stOK.Render("✔ no health warnings")
+		health := stOK.Render("✓ no health warnings")
 		switch {
 		case m.snapErr != "":
-			health = stFail.Render("✖ " + m.snapErr)
+			health = stFail.Render("✗ " + m.snapErr)
 		case s.Backend == "NeedsLogin":
 			health = stWarn.Render("▲ login required")
 		case s.Backend == "NeedsMachineAuth":
@@ -247,7 +247,7 @@ func (m *Model) accountsPanel(w, h int) string {
 	for i, a := range m.accountItems() {
 		mark := "  "
 		if a.Selected {
-			mark = "✔ "
+			mark = "✓ "
 		}
 		label := a.Label()
 		plain := mark + label + " " + a.Tailnet
@@ -456,6 +456,8 @@ func (m *Model) serveDetails(r tailscale.ServeRoute, w int) []string {
 	add := func(k, v string) { d = append(d, kv(k, v, w)...) }
 	if u := r.URL(); u != "" {
 		add("URL", u)
+	} else if r.Host != "" {
+		add("Host", r.Host)
 	}
 	add("Protocol", r.Proto)
 	add("Target", r.Target)
@@ -499,7 +501,7 @@ func (m *Model) accountDetails(w int) []string {
 func (m *Model) logPanel(w, h int) string {
 	var lines []string
 	for _, e := range m.log {
-		glyph := map[entryKind]string{eRun: stAccent.Render("›"), eOK: stOK.Render("✔"), eFail: stFail.Render("✖"), eInfo: stDim.Render("·")}[e.kind]
+		glyph := map[entryKind]string{eRun: stAccent.Render("›"), eOK: stOK.Render("✓"), eFail: stFail.Render("✗"), eInfo: stDim.Render("·")}[e.kind]
 		lines = append(lines, " "+stDim.Render(e.at.Format("15:04:05"))+" "+glyph+" "+e.text)
 		for _, dl := range e.detail {
 			lines = append(lines, "            "+stDim.Render("│ "+dl))

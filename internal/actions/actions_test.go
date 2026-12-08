@@ -179,6 +179,10 @@ func TestServeActions(t *testing.T) {
 	if tcp["t"].Addr != "100.80.0.10:5432" || tcp["o"].Label != "" || strings.Join(tcp["D"].Op.Args(), " ") != "serve --tcp=5432 off" {
 		t.Fatalf("tcp = %+v", tcp)
 	}
+	tcpFunnel := byKey(Serve(c, tailscale.ServeRoute{Proto: "tcp", Host: "desktop.tail1234.ts.net", Port: 8443, Target: "127.0.0.1:8443", Funnel: true}))
+	if !strings.Contains(tcpFunnel["D"].Risk, "desktop.tail1234.ts.net:8443") || !strings.Contains(tcpFunnel["D"].Risk, "Funnel") {
+		t.Fatalf("tcp funnel disable risk = %q", tcpFunnel["D"].Risk)
+	}
 	if mac := byKey(Serve(Context{Snap: c.Snap, GOOS: "darwin"}, tailscale.ServeRoute{Proto: "http", Host: "h", Port: 80, Path: "/"})); mac["o"].Argv[0] != "open" {
 		t.Fatal("macOS should use open")
 	}

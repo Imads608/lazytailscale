@@ -115,8 +115,10 @@ func Self(c Context) []Action {
 		}
 	}
 	if ex, ok := s.ExitNode(); ok {
-		acts = append(acts, elevated("Stop using exit node", "x", ops.ClearExitNode(),
-			"Stops routing internet traffic through "+ex.Name+".", ""))
+		a := elevated("Stop using exit node", "x", ops.ClearExitNode(),
+			"Stops routing internet traffic through "+ex.Name+".", "")
+		a.Subject = ex.Key()
+		acts = append(acts, a)
 	}
 	acts = append(acts, copyAddr(s.Self)...)
 	return acts
@@ -148,8 +150,10 @@ func Peer(c Context, n tailscale.Node) []Action {
 	acts = append(acts, copyAddr(n)...)
 	switch {
 	case n.ExitNode:
-		acts = append(acts, elevated("Stop using as exit node", "x", ops.ClearExitNode(),
-			"Stops routing internet traffic through "+n.Name+".", ""))
+		a := elevated("Stop using as exit node", "x", ops.ClearExitNode(),
+			"Stops routing internet traffic through "+n.Name+".", "")
+		a.Subject = n.Key()
+		acts = append(acts, a)
 	case n.ExitNodeOption:
 		if op, err := ops.SetExitNode(addr); err != nil {
 			acts = append(acts, disabled("Use as exit node", "e", err.Error()))
@@ -159,7 +163,9 @@ func Peer(c Context, n tailscale.Node) []Action {
 			if !n.Online {
 				risk += " " + n.Name + " is offline, so internet access will fail until it returns."
 			}
-			acts = append(acts, elevated("Use as exit node", "e", op, "Sets "+n.Name+" as this device's exit node.", risk))
+			a := elevated("Use as exit node", "e", op, "Sets "+n.Name+" as this device's exit node.", risk)
+			a.Subject = n.Key()
+			acts = append(acts, a)
 		}
 	}
 	return acts
@@ -249,6 +255,8 @@ func Serve(c Context, r tailscale.ServeRoute) []Action {
 	where := "this route"
 	if url := r.URL(); url != "" {
 		where = url
+	} else if r.Host != "" {
+		where = net.JoinHostPort(r.Host, strconv.Itoa(r.Port))
 	}
 	risk := "Devices using " + where + " lose access until the route is re-added."
 	if r.Funnel {

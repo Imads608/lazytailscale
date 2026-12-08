@@ -141,7 +141,7 @@ func (n Node) Host() string {
 // ServeRoute is one entry of this node's Tailscale Serve configuration.
 type ServeRoute struct {
 	Proto  string // https, http, tcp or tls-terminated-tcp
-	Host   string // tailnet host name the route is served on (web routes)
+	Host   string // tailnet host name the route is served on, when known
 	Port   int
 	Path   string // mount path for web routes, "/" by default
 	Target string // proxied URL, file path, or "text"

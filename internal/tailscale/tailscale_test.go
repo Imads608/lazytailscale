@@ -94,23 +94,54 @@ func TestParseServe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(routes) != 4 {
+	if len(routes) != 5 {
 		t.Fatalf("routes = %+v", routes)
 	}
 	want := []struct {
-		key, target, url string
-		funnel           bool
+		key, host, target, url string
+		funnel                 bool
 	}{
-		{"http:80/", "text", "http://desktop.tail1234.ts.net/", false},
-		{"https:443/", "http://127.0.0.1:3000", "https://desktop.tail1234.ts.net/", true},
-		{"https:443/docs", "/srv/docs", "https://desktop.tail1234.ts.net/docs", true},
-		{"tcp:5432", "127.0.0.1:5432", "", false},
+		{"http:80/", "desktop.tail1234.ts.net", "text", "http://desktop.tail1234.ts.net/", false},
+		{"https:443/", "desktop.tail1234.ts.net", "http://127.0.0.1:3000", "https://desktop.tail1234.ts.net/", true},
+		{"https:443/docs", "desktop.tail1234.ts.net", "/srv/docs", "https://desktop.tail1234.ts.net/docs", true},
+		{"tcp:5432", "", "127.0.0.1:5432", "", false},
+		{"tcp:8443", "desktop.tail1234.ts.net", "127.0.0.1:8443", "", true},
 	}
 	for i, w := range want {
 		r := routes[i]
-		if r.Key() != w.key || r.Target != w.target || r.URL() != w.url || r.Funnel != w.funnel {
+		if r.Key() != w.key || r.Host != w.host || r.Target != w.target || r.URL() != w.url || r.Funnel != w.funnel {
 			t.Errorf("route %d = %+v (key %s url %s), want %+v", i, r, r.Key(), r.URL(), w)
 		}
+	}
+}
+
+func TestParseServeTCPFunnel(t *testing.T) {
+	raw := `{
+		"TCP": {
+			"8443": {"TCPForward": "127.0.0.1:8443", "TerminateTLS": "node.tail1234.ts.net"},
+			"9443": {"TCPForward": "127.0.0.1:9443", "TerminateTLS": "node.tail1234.ts.net"},
+			"10000": {"TCPForward": "127.0.0.1:10000"}
+		},
+		"AllowFunnel": {
+			"node.tail1234.ts.net:8443": true,
+			"node.tail1234.ts.net:10000": false
+		}
+	}`
+	routes, err := ParseServe([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(routes) != 3 {
+		t.Fatalf("routes = %+v", routes)
+	}
+	if routes[0].Proto != "tls-terminated-tcp" || routes[0].Host != "node.tail1234.ts.net" || !routes[0].Funnel {
+		t.Errorf("8443 = %+v", routes[0])
+	}
+	if routes[1].Proto != "tls-terminated-tcp" || routes[1].Host != "node.tail1234.ts.net" || routes[1].Funnel {
+		t.Errorf("9443 = %+v", routes[1])
+	}
+	if routes[2].Proto != "tcp" || routes[2].Host != "node.tail1234.ts.net" || routes[2].Funnel {
+		t.Errorf("10000 = %+v", routes[2])
 	}
 }
 
@@ -207,7 +238,7 @@ func TestClientSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Peers) != 4 || len(s.Serve) != 4 || s.ServeErr != "" || !s.TakenAt.Equal(now) {
+	if len(s.Peers) != 4 || len(s.Serve) != 5 || s.ServeErr != "" || !s.TakenAt.Equal(now) {
 		t.Fatalf("snapshot = %d peers %d routes err %q at %v", len(s.Peers), len(s.Serve), s.ServeErr, s.TakenAt)
 	}
 }

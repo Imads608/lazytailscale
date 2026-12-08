@@ -24,10 +24,10 @@ A keyboard-driven terminal UI for Tailscale, in the spirit of lazygit and lazydo
 ╭─[3] Serve──────────────────────────╮╰────────────────────────────────────────────────────────────╯
 │:80/           → text               │╭─Command log────────────────────────────────────────────────╮
 │:443/          → 127.0.0.1:3000     ││ 12:00:00 › $ tailscale ping --c 5 --timeout 3s 100.80.0.20 │
-│:443/docs      → /srv/docs          ││ 12:00:00 ✔ ping raspberrypi: direct via 192.168.1.20:41641…│
+│:443/docs      → /srv/docs          ││ 12:00:00 ✓ ping raspberrypi: direct via 192.168.1.20:41641…│
 ╰────────────────────────────────────╯│                                                            │
 ╭─[4] Accounts───────────────────────╮│                                                            │
-│✔ user@example.com                  ││                                                            │
+│✓ user@example.com                  ││                                                            │
 │  L load all accounts               ││                                                            │
 ╰────────────────────────────────────╯╰────────────────────────────────────────────────────────────╯
  tab panel · j/k move · enter actions · / filter · r refresh · ? keys · q quit    ● live · every 3s
