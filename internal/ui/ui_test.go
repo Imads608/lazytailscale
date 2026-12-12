@@ -451,15 +451,22 @@ func TestLoadAccountsWithElevation(t *testing.T) {
 
 func TestSendFileAsksForPathThenPlans(t *testing.T) {
 	h := newHarness(t)
-	path := filepath.Join(t.TempDir(), "notes.txt")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "notes.txt")
 	if err := os.WriteFile(path, []byte("hi"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	h.m.fileDir = dir
 	h.runner.resp["sudo -n -- /usr/bin/tailscale file cp --name=notes.txt - 100.80.0.20:"] = response{}
 	h.selectPeer("raspberrypi")
 	h.press("f")
+	if h.m.pop == nil || h.m.pop.kind != popFile {
+		t.Fatalf("send file should open the file picker, got %+v", h.m.pop)
+	}
+	// Switch to manual path entry with 'i' and validate empty input + pasted path.
+	h.press("i")
 	if h.m.pop == nil || h.m.pop.kind != popInput {
-		t.Fatal("send file should ask for a path")
+		t.Fatal("i should open manual path input")
 	}
 	h.press("enter")
 	if !strings.Contains(h.screen(), "enter a file path") {
@@ -479,6 +486,191 @@ func TestSendFileAsksForPathThenPlans(t *testing.T) {
 	}
 	if len(h.runner.stdin) != 1 || h.runner.stdin[0] != "hi" {
 		t.Fatalf("file contents must be streamed on stdin, got %q", h.runner.stdin)
+	}
+}
+
+func TestFilePickerBrowseFilterHiddenAndRememberDir(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "docs")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	report := filepath.Join(sub, "report.pdf")
+	secret := filepath.Join(sub, ".env")
+	alpha := filepath.Join(root, "alpha.txt")
+	for p, body := range map[string]string{report: "pdfdata", secret: "k=v", alpha: "a"} {
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h := newHarness(t)
+	h.m.fileDir = root
+	h.runner.resp["sudo -n -- /usr/bin/tailscale file cp --name=report.pdf - 100.80.0.20:"] = response{}
+	h.selectPeer("raspberrypi")
+	h.press("f")
+	if h.m.pop == nil || h.m.pop.kind != popFile {
+		t.Fatal("expected file picker")
+	}
+
+	// Verify exact dimensions with file picker open across sizes.
+	for _, sz := range [][2]int{{60, 16}, {80, 24}, {120, 34}} {
+		h.m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		assertDims(t, h.m.render(), sz[0], sz[1])
+	}
+	h.m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// Directories sort before files, so cursor 0 is docs/.
+	if e, ok := h.m.pop.picker.selected(); !ok || !e.isDir || e.name != "docs" {
+		t.Fatalf("first entry = %+v, want docs/", e)
+	}
+	// Enter docs/, check dotfiles are hidden by default.
+	h.press("enter")
+	if h.m.pop.picker.dir != sub {
+		t.Fatalf("dir = %q, want %q", h.m.pop.picker.dir, sub)
+	}
+	if strings.Contains(h.screen(), ".env") {
+		t.Fatalf("dotfiles should be hidden by default:\n%s", h.screen())
+	}
+	// Toggle dotfiles with '.', verify .env appears.
+	h.press(".")
+	if !strings.Contains(h.screen(), ".env") {
+		t.Fatalf("expected .env after toggling hidden:\n%s", h.screen())
+	}
+	// Go up with 'h' and verify cursor lands back on docs/.
+	h.press("h")
+	if h.m.pop.picker.dir != root {
+		t.Fatalf("dir after h = %q, want %q", h.m.pop.picker.dir, root)
+	}
+	if e, ok := h.m.pop.picker.selected(); !ok || e.name != "docs" {
+		t.Fatalf("cursor after h = %+v, want docs", e)
+	}
+	// Re-enter docs/, filter for "rep", pick report.pdf.
+	h.press("l", "/", "r", "e", "p", "enter")
+	if vis := h.m.pop.picker.visible(); len(vis) != 1 || vis[0].name != "report.pdf" {
+		t.Fatalf("filtered entries = %+v", vis)
+	}
+	h.press("enter")
+	if h.m.pop == nil || h.m.pop.kind != popPlan || !strings.Contains(h.screen(), "report.pdf (7 B)") {
+		t.Fatalf("expected plan for report.pdf:\n%s", h.screen())
+	}
+	// Esc from plan returns to the file picker, then enter + y sends it.
+	h.press("esc")
+	if h.m.pop == nil || h.m.pop.kind != popFile {
+		t.Fatalf("esc from plan should return to file picker, got %+v", h.m.pop)
+	}
+	h.press("enter", "y")
+	if len(h.runner.stdin) != 1 || h.runner.stdin[0] != "pdfdata" {
+		t.Fatalf("stdin = %q, want pdfdata", h.runner.stdin)
+	}
+	// Next 'f' remembers the last directory (docs) and hidden toggle.
+	h.press("f")
+	if h.m.pop == nil || h.m.pop.kind != popFile || h.m.pop.picker.dir != sub || !h.m.pop.picker.showHidden {
+		t.Fatalf("picker did not remember last dir/hidden: %+v", h.m.pop.picker)
+	}
+}
+
+func TestFilePickerPasteDragAndDrop(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "dropdir")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(sub, "my photo.png")
+	if err := os.WriteFile(file, []byte("PNG"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newHarness(t)
+	h.m.fileDir = root
+	h.selectPeer("raspberrypi")
+	h.press("f")
+
+	// Dropping a directory navigates into it.
+	h.drive(func() tea.Msg { return tea.PasteMsg{Content: "'" + sub + "'\n"} })
+	if h.m.pop == nil || h.m.pop.kind != popFile || h.m.pop.picker.dir != sub {
+		t.Fatalf("dropping a directory should navigate into it: %+v", h.m.pop)
+	}
+
+	// Dropping a file:// URI jumps straight into the Plan popup.
+	uri := "file://" + strings.ReplaceAll(file, " ", "%20") + "\n"
+	h.drive(func() tea.Msg { return tea.PasteMsg{Content: uri} })
+	if h.m.pop == nil || h.m.pop.kind != popPlan || h.m.pop.plan.StdinFile != file {
+		t.Fatalf("dropping a file URI should open Plan for %q, got %+v", file, h.m.pop)
+	}
+}
+
+func TestPathInputTabCompletion(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "reports")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"report-a.txt", "report-b.txt"} {
+		if err := os.WriteFile(filepath.Join(sub, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h := newHarness(t)
+	h.m.fileDir = root
+	h.selectPeer("raspberrypi")
+	h.press("f", "i")
+	if h.m.pop == nil || h.m.pop.kind != popInput {
+		t.Fatal("expected popInput")
+	}
+
+	// Single match completes directory with trailing '/'.
+	h.press("r", "e", "p", "tab")
+	if got := h.m.pop.input.Value(); got != "reports/" {
+		t.Fatalf("after single-match tab = %q, want reports/", got)
+	}
+	// Multiple matches extend to longest common prefix and show candidates.
+	h.press("tab")
+	if got := h.m.pop.input.Value(); got != "reports/report-" {
+		t.Fatalf("after LCP tab = %q, want reports/report-", got)
+	}
+	if !strings.Contains(h.screen(), "report-a.txt") || !strings.Contains(h.screen(), "report-b.txt") {
+		t.Fatalf("expected candidates preview:\n%s", h.screen())
+	}
+	// Repeated Tab cycles candidates; enter resolves relative to picker baseDir.
+	h.press("tab")
+	if got := h.m.pop.input.Value(); got != "reports/report-a.txt" {
+		t.Fatalf("after cycle tab 1 = %q", got)
+	}
+	h.press("tab")
+	if got := h.m.pop.input.Value(); got != "reports/report-b.txt" {
+		t.Fatalf("after cycle tab 2 = %q", got)
+	}
+	h.press("enter")
+	want := filepath.Join(sub, "report-b.txt")
+	if h.m.pop == nil || h.m.pop.kind != popPlan || h.m.pop.plan.StdinFile != want {
+		t.Fatalf("expected plan for %q, got %+v", want, h.m.pop)
+	}
+}
+
+func TestFilePickerCancelledWhenPeerGoesOffline(t *testing.T) {
+	h := newHarness(t)
+	h.m.fileDir = t.TempDir()
+	h.selectPeer("raspberrypi")
+	h.press("f")
+	if h.m.pop == nil || h.m.pop.kind != popFile {
+		t.Fatal("expected file picker")
+	}
+
+	s := fixtureSnapshot(t)
+	for i := range s.Peers {
+		if s.Peers[i].Name == "raspberrypi" {
+			s.Peers[i].Online = false
+			s.Peers[i].TaildropOK = false
+		}
+	}
+	h.m.Update(snapshotMsg{snap: s})
+	if h.m.pop != nil {
+		t.Fatalf("file picker must close when peer goes offline, got %+v", h.m.pop)
+	}
+	if !strings.Contains(h.logText(), "cancelled File to send to raspberrypi: Tailscale state changed") {
+		t.Fatalf("log = %s", h.logText())
 	}
 }
 

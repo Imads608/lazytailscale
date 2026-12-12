@@ -5,6 +5,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -29,6 +30,7 @@ type Config struct {
 	Interval    time.Duration // how often to re-read state
 	OverTailnet bool          // this session itself arrives over Tailscale
 	GOOS        string
+	StartDir    string // initial directory for file pickers; empty uses cwd
 	Now         func() time.Time
 }
 
@@ -66,6 +68,7 @@ const (
 	popMenu popKind = iota
 	popPlan
 	popInput
+	popFile
 	popHelp
 )
 
@@ -79,17 +82,24 @@ type planRef struct {
 }
 
 type popup struct {
-	kind     popKind
-	title    string
-	acts     []actions.Action
-	cursor   int
-	notice   string
-	plan     actions.Action
-	ref      planRef
-	input    textinput.Model
-	spec     *actions.Input
-	inputErr string
-	back     *popup
+	kind       popKind
+	title      string
+	acts       []actions.Action
+	cursor     int
+	notice     string
+	plan       actions.Action
+	ref        planRef
+	input      textinput.Model
+	spec       *actions.Input
+	inputErr   string
+	picker     *filePicker
+	baseDir    string
+	homeDir    string
+	tabMatches []string
+	tabBase    string
+	tabIdx     int
+	tabNotice  string
+	back       *popup
 }
 
 type tickMsg struct{ gen int }
@@ -127,6 +137,9 @@ type Model struct {
 	filtering bool
 	filterIn  textinput.Model
 
+	fileDir    string
+	showHidden bool
+
 	log     []logEntry
 	running int
 	pop     *popup
@@ -139,7 +152,7 @@ func New(cfg Config) *Model {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	m := &Model{cfg: cfg, pings: map[string]tailscale.Ping{}, focus: pPeers}
+	m := &Model{cfg: cfg, pings: map[string]tailscale.Ping{}, focus: pPeers, fileDir: cfg.StartDir}
 	m.filterIn = newInput("/", "filter peers")
 	return m
 }
@@ -711,6 +724,30 @@ func (m *Model) cancelPlan(p *popup) {
 	m.addLog(eInfo, fmt.Sprintf("cancelled %s plan: Tailscale state changed", p.plan.Label))
 }
 
+// reconcileBack refreshes any ancestor popup in a stack (e.g. menu <- picker <- plan).
+func (m *Model) reconcileBack(back *popup) *popup {
+	if back == nil {
+		return nil
+	}
+	switch back.kind {
+	case popMenu:
+		if !m.refreshMenu(back) {
+			return nil
+		}
+		return back
+	case popFile, popInput:
+		a, ok := m.lookupAction(back.ref)
+		if !ok || a.Disabled != "" || a.Input == nil {
+			return nil
+		}
+		back.spec = a.Input
+		back.back = m.reconcileBack(back.back)
+		return back
+	default:
+		return back
+	}
+}
+
 // reconcilePopup keeps open popups aligned with newly arrived state and
 // cancels any plan whose preconditions, target, or effect changed.
 func (m *Model) reconcilePopup() {
@@ -724,7 +761,7 @@ func (m *Model) reconcilePopup() {
 			m.pop = nil
 			m.addLog(eInfo, "closed actions menu: selection no longer exists")
 		}
-	case popInput:
+	case popFile, popInput:
 		a, ok := m.lookupAction(p.ref)
 		if !ok || a.Disabled != "" || a.Input == nil {
 			m.pop = nil
@@ -732,17 +769,13 @@ func (m *Model) reconcilePopup() {
 			return
 		}
 		p.spec = a.Input
-		if p.back != nil && !m.refreshMenu(p.back) {
-			p.back = nil
-		}
+		p.back = m.reconcileBack(p.back)
 	case popPlan:
 		if !m.planStillValid(p) {
 			m.cancelPlan(p)
 			return
 		}
-		if p.back != nil && !m.refreshMenu(p.back) {
-			p.back = nil
-		}
+		p.back = m.reconcileBack(p.back)
 	}
 }
 
@@ -769,8 +802,34 @@ func (m *Model) filterKey(msg tea.KeyPressMsg) tea.Cmd {
 func (m *Model) routeToInput(msg tea.Msg) tea.Cmd {
 	var cmd tea.Cmd
 	switch {
+	case m.pop != nil && m.pop.kind == popFile:
+		fp := m.pop.picker
+		if fp.filtering {
+			fp.filterIn, cmd = fp.filterIn.Update(msg)
+			fp.filter = strings.TrimSpace(fp.filterIn.Value())
+			fp.cursor = 0
+			fp.err = ""
+			return cmd
+		}
+		if paste, ok := msg.(tea.PasteMsg); ok {
+			resolved, isDir := resolvePath(paste.Content, fp.dir, fp.home)
+			if resolved == "" {
+				return nil
+			}
+			if isDir {
+				if err := fp.load(resolved, ""); err == nil {
+					m.fileDir = fp.dir
+				}
+				return nil
+			}
+			return m.pickFile(m.pop, resolved, m.pop)
+		}
 	case m.pop != nil && m.pop.kind == popInput:
 		m.pop.input, cmd = m.pop.input.Update(msg)
+		m.pop.inputErr = ""
+		m.pop.tabMatches = nil
+		m.pop.tabIdx = -1
+		m.pop.tabNotice = ""
 	case m.filtering:
 		m.filterIn, cmd = m.filterIn.Update(msg)
 		m.filter = strings.TrimSpace(m.filterIn.Value())
@@ -790,10 +849,15 @@ func (m *Model) trigger(a actions.Action, back *popup, ref planRef) tea.Cmd {
 			m.addLog(eInfo, a.Label+" is unavailable: "+a.Disabled)
 		}
 		return nil
+	case a.Input != nil && a.Input.Kind == actions.InputFile:
+		fp := newFilePicker(m.fileDir, m.showHidden)
+		m.fileDir = fp.dir
+		m.pop = &popup{kind: popFile, title: a.Input.Prompt, spec: a.Input, picker: fp, ref: ref, back: back}
+		return nil
 	case a.Input != nil:
 		in := newInput("> ", a.Input.Placeholder)
 		in.SetWidth(max(10, min(m.w-12, 64)))
-		m.pop = &popup{kind: popInput, title: a.Label, spec: a.Input, input: in, ref: ref, back: back}
+		m.pop = &popup{kind: popInput, title: a.Label, spec: a.Input, input: in, ref: ref, tabIdx: -1, back: back}
 		return m.pop.input.Focus()
 	case a.Confirm:
 		m.pop = &popup{kind: popPlan, plan: a, ref: ref, back: back}
@@ -802,6 +866,42 @@ func (m *Model) trigger(a actions.Action, back *popup, ref planRef) tea.Cmd {
 		m.pop = nil
 		return m.start(a)
 	}
+}
+
+func (m *Model) openPathInput(p *popup) tea.Cmd {
+	in := newInput("> ", p.spec.Placeholder)
+	in.SetWidth(max(10, min(m.w-12, 64)))
+	m.pop = &popup{
+		kind:    popInput,
+		title:   "Enter file path",
+		spec:    p.spec,
+		input:   in,
+		ref:     p.ref,
+		baseDir: p.picker.dir,
+		homeDir: p.picker.home,
+		tabIdx:  -1,
+		back:    p,
+	}
+	return m.pop.input.Focus()
+}
+
+func (m *Model) pickFile(p *popup, val string, back *popup) tea.Cmd {
+	a, err := p.spec.Complete(val)
+	if err != nil {
+		if p.kind == popFile {
+			p.picker.err = err.Error()
+		} else {
+			p.inputErr = err.Error()
+		}
+		return nil
+	}
+	if a.StdinFile != "" {
+		m.fileDir = filepath.Dir(a.StdinFile)
+	}
+	ref := p.ref
+	ref.inputValue = val
+	ref.snapLogin, ref.snapTailnet = m.snap.Login, m.snap.Tailnet
+	return m.trigger(a, back, ref)
 }
 
 func (m *Model) start(a actions.Action) tea.Cmd {
@@ -858,27 +958,169 @@ func (m *Model) popupKey(msg tea.KeyPressMsg) tea.Cmd {
 		case "n", "esc", "q", "h", "left":
 			m.pop = p.back
 		}
+	case popFile:
+		return m.filePickerKey(p, msg)
 	case popInput:
-		switch k {
-		case "esc":
-			m.pop = p.back
-		case "enter":
-			val := p.input.Value()
-			a, err := p.spec.Complete(val)
-			if err != nil {
-				p.inputErr = err.Error()
-				return nil
-			}
-			ref := p.ref
-			ref.inputValue = val
-			ref.snapLogin, ref.snapTailnet = m.snap.Login, m.snap.Tailnet
-			return m.trigger(a, p.back, ref)
-		default:
-			var cmd tea.Cmd
-			p.input, cmd = p.input.Update(msg)
-			p.inputErr = ""
-			return cmd
-		}
+		return m.inputKey(p, msg)
 	}
 	return nil
+}
+
+func (m *Model) filePickerKey(p *popup, msg tea.KeyPressMsg) tea.Cmd {
+	fp, k := p.picker, msg.String()
+	if fp.filtering {
+		switch k {
+		case "esc":
+			fp.filtering, fp.filter = false, ""
+			fp.filterIn.SetValue("")
+			fp.filterIn.Blur()
+			fp.cursor = 0
+		case "enter":
+			fp.filtering = false
+			fp.filterIn.Blur()
+		default:
+			var cmd tea.Cmd
+			fp.filterIn, cmd = fp.filterIn.Update(msg)
+			fp.filter = strings.TrimSpace(fp.filterIn.Value())
+			fp.cursor = 0
+			fp.err = ""
+			return cmd
+		}
+		return nil
+	}
+	switch k {
+	case "j", "down":
+		fp.move(1)
+	case "k", "up":
+		fp.move(-1)
+	case "pgdown", "ctrl+d":
+		fp.move(10)
+	case "pgup", "ctrl+u":
+		fp.move(-10)
+	case "g", "home":
+		fp.move(-1 << 20)
+	case "G", "end":
+		fp.move(1 << 20)
+	case "h", "left", "backspace":
+		fp.parent()
+		m.fileDir = fp.dir
+	case "l", "right":
+		if e, ok := fp.selected(); ok && e.isDir {
+			if err := fp.load(e.path, ""); err == nil {
+				m.fileDir = fp.dir
+			}
+		}
+	case "enter", "space", " ":
+		e, ok := fp.selected()
+		if !ok {
+			return nil
+		}
+		if e.isDir {
+			if err := fp.load(e.path, ""); err == nil {
+				m.fileDir = fp.dir
+			}
+			return nil
+		}
+		m.fileDir = fp.dir
+		return m.pickFile(p, e.path, p)
+	case ".":
+		fp.toggleHidden()
+		m.showHidden = fp.showHidden
+	case "~":
+		fp.goHome()
+		m.fileDir = fp.dir
+	case "/":
+		fp.filtering = true
+		fp.filterIn.SetValue(fp.filter)
+		fp.filterIn.CursorEnd()
+		return fp.filterIn.Focus()
+	case "i":
+		return m.openPathInput(p)
+	case "esc":
+		if fp.filter != "" {
+			fp.filter = ""
+			fp.filterIn.SetValue("")
+			fp.cursor = 0
+			return nil
+		}
+		m.pop = p.back
+	case "q":
+		m.pop = p.back
+	}
+	return nil
+}
+
+func (m *Model) inputKey(p *popup, msg tea.KeyPressMsg) tea.Cmd {
+	k := msg.String()
+	switch k {
+	case "esc":
+		m.pop = p.back
+	case "tab":
+		if p.spec.Kind == actions.InputFile {
+			m.completeInputTab(p, 1)
+		}
+	case "shift+tab":
+		if p.spec.Kind == actions.InputFile && len(p.tabMatches) > 0 {
+			m.completeInputTab(p, -1)
+		}
+	case "enter":
+		val := p.input.Value()
+		if p.spec.Kind == actions.InputFile && strings.TrimSpace(val) != "" {
+			val, _ = resolvePath(val, p.baseDir, p.homeDir)
+		}
+		return m.pickFile(p, val, p.back)
+	default:
+		var cmd tea.Cmd
+		p.input, cmd = p.input.Update(msg)
+		p.inputErr = ""
+		p.tabMatches = nil
+		p.tabIdx = -1
+		p.tabNotice = ""
+		return cmd
+	}
+	return nil
+}
+
+func (m *Model) completeInputTab(p *popup, dir int) {
+	p.inputErr = ""
+	if len(p.tabMatches) > 0 {
+		if dir > 0 {
+			if p.tabIdx < 0 {
+				p.tabIdx = 0
+			} else {
+				p.tabIdx = (p.tabIdx + 1) % len(p.tabMatches)
+			}
+		} else {
+			if p.tabIdx <= 0 {
+				p.tabIdx = len(p.tabMatches) - 1
+			} else {
+				p.tabIdx--
+			}
+		}
+		p.input.SetValue(p.tabBase + p.tabMatches[p.tabIdx])
+		p.input.CursorEnd()
+		p.tabNotice = ""
+		return
+	}
+	cur := p.input.Value()
+	completed, base, matches, notice := completePath(cur, p.baseDir, p.homeDir)
+	p.tabNotice = notice
+	if len(matches) == 0 {
+		p.input.SetValue(completed)
+		p.input.CursorEnd()
+		p.tabMatches = nil
+		p.tabIdx = -1
+		return
+	}
+	p.tabMatches = matches
+	p.tabBase = base
+	if completed != cur {
+		p.input.SetValue(completed)
+		p.input.CursorEnd()
+		p.tabIdx = -1
+		return
+	}
+	p.tabIdx = 0
+	p.input.SetValue(base + matches[0])
+	p.input.CursorEnd()
 }

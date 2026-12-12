@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -65,8 +66,18 @@ type Action struct {
 	Disabled string
 }
 
+// InputKind says what kind of value Input asks for, so the UI can choose an
+// appropriate prompt (such as a file browser for InputFile).
+type InputKind int
+
+const (
+	InputText InputKind = iota
+	InputFile
+)
+
 // Input asks for a value before the action can be planned.
 type Input struct {
+	Kind                InputKind
 	Prompt, Placeholder string
 	Complete            func(value string) (Action, error)
 }
@@ -187,6 +198,7 @@ func sendFile(n tailscale.Node) Action {
 		target = n.DNSName
 	}
 	return Action{Label: label, Key: key, Input: &Input{
+		Kind:        InputFile,
 		Prompt:      "File to send to " + n.Name,
 		Placeholder: "~/path/to/file",
 		Complete: func(value string) (Action, error) {
@@ -205,19 +217,107 @@ func sendFile(n tailscale.Node) Action {
 	}}
 }
 
-func regularFile(value string) (string, os.FileInfo, error) {
-	p := strings.TrimSpace(value)
-	if p == "" {
-		return "", nil, errors.New("enter a file path")
+// NormalizePath cleans up pasted or drag-and-dropped paths such as file:// URIs,
+// shell-quoted strings, and backslash-escaped spaces.
+func NormalizePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
 	}
+	if strings.HasPrefix(s, "file://") {
+		if u, err := url.Parse(s); err == nil && u.Scheme == "file" && (u.Host == "" || u.Host == "localhost") && u.Path != "" {
+			return u.Path
+		}
+	}
+	if unq, ok := unquoteShellPath(s); ok {
+		return unq
+	}
+	return s
+}
+
+func unquoteShellPath(s string) (string, bool) {
+	var b strings.Builder
+	b.Grow(len(s))
+	inSingle, inDouble, escaped := false, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case escaped:
+			if inDouble && c != '"' && c != '\\' && c != '$' && c != '`' {
+				b.WriteByte('\\')
+			}
+			b.WriteByte(c)
+			escaped = false
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+			} else {
+				b.WriteByte(c)
+			}
+		case inDouble:
+			switch c {
+			case '"':
+				inDouble = false
+			case '\\':
+				escaped = true
+			default:
+				b.WriteByte(c)
+			}
+		default:
+			switch c {
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case '\\':
+				escaped = true
+			default:
+				b.WriteByte(c)
+			}
+		}
+	}
+	if inSingle || inDouble || escaped {
+		return s, false
+	}
+	return b.String(), true
+}
+
+func expandHome(p string) (string, error) {
 	if p == "~" || strings.HasPrefix(p, "~/") {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", nil, err
+			return "", err
 		}
-		p = filepath.Join(home, strings.TrimPrefix(p, "~"))
+		return filepath.Join(home, strings.TrimPrefix(p, "~")), nil
 	}
-	p, err := filepath.Abs(p)
+	return p, nil
+}
+
+func regularFile(value string) (string, os.FileInfo, error) {
+	raw := strings.TrimSpace(value)
+	if raw == "" {
+		return "", nil, errors.New("enter a file path")
+	}
+	// Try the literal path first so filenames containing quotes or backslashes still work.
+	if lit, err := expandHome(raw); err == nil {
+		if abs, err := filepath.Abs(lit); err == nil {
+			if info, err := os.Stat(abs); err == nil {
+				if !info.Mode().IsRegular() {
+					return "", nil, fmt.Errorf("%s is not a regular file", abs)
+				}
+				return abs, info, nil
+			}
+		}
+	}
+	p := NormalizePath(raw)
+	if p == "" {
+		return "", nil, errors.New("enter a file path")
+	}
+	p, err := expandHome(p)
+	if err != nil {
+		return "", nil, err
+	}
+	p, err = filepath.Abs(p)
 	if err != nil {
 		return "", nil, err
 	}

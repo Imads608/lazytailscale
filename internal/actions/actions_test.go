@@ -143,25 +143,51 @@ func TestPeerActions(t *testing.T) {
 func TestSendFileValidatesAndPlans(t *testing.T) {
 	s := snap(t)
 	send := byKey(Peer(Context{Snap: s}, peer(t, s, "raspberrypi")))["f"]
+	if send.Input == nil || send.Input.Kind != InputFile {
+		t.Fatalf("send file input kind = %+v, want InputFile", send.Input)
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "report one.txt")
 	if err := os.WriteFile(path, []byte("hello"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a, err := send.Input.Complete(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Taildrop needs tailscaled write access, so the send is elevated, but
-	// the file is streamed from stdin so root never opens the user's path.
-	if !a.Confirm || !a.Long || a.Mode != Elevated || a.StdinFile != path ||
-		strings.Join(a.Op.Args(), "|") != "file|cp|--name=report one.txt|-|100.80.0.20:" ||
-		!strings.Contains(a.Effect, "report one.txt (5 B)") {
-		t.Fatalf("planned = %+v", a)
+	quoted := "'" + path + "' \n"
+	escaped := strings.ReplaceAll(path, " ", `\ `)
+	fileURI := "file://" + strings.ReplaceAll(path, " ", "%20")
+	for _, variant := range []string{path, quoted, `"` + path + `"`, escaped, fileURI} {
+		a, err := send.Input.Complete(variant)
+		if err != nil {
+			t.Fatalf("Complete(%q): %v", variant, err)
+		}
+		// Taildrop needs tailscaled write access, so the send is elevated, but
+		// the file is streamed from stdin so root never opens the user's path.
+		if !a.Confirm || !a.Long || a.Mode != Elevated || a.StdinFile != path ||
+			strings.Join(a.Op.Args(), "|") != "file|cp|--name=report one.txt|-|100.80.0.20:" ||
+			!strings.Contains(a.Effect, "report one.txt (5 B)") {
+			t.Fatalf("planned(%q) = %+v", variant, a)
+		}
 	}
 	for _, bad := range []string{"", dir, filepath.Join(dir, "missing")} {
 		if _, err := send.Input.Complete(bad); err == nil {
 			t.Errorf("Complete(%q) should fail", bad)
+		}
+	}
+}
+
+func TestNormalizePath(t *testing.T) {
+	cases := map[string]string{
+		"  '/tmp/my file.txt' \n":          "/tmp/my file.txt",
+		`'/tmp/it'\''s here.txt'`:          "/tmp/it's here.txt",
+		`"/tmp/a \"quoted\" file.txt"`:     `/tmp/a "quoted" file.txt`,
+		`/tmp/my\ file\ \(1\).txt`:         "/tmp/my file (1).txt",
+		"file:///tmp/report%20one+2.txt":   "/tmp/report one+2.txt",
+		"file://localhost/tmp/a%20b.txt\n": "/tmp/a b.txt",
+		"'~/Downloads/pic 1.png'":          "~/Downloads/pic 1.png",
+		"   ":                              "",
+	}
+	for in, want := range cases {
+		if got := NormalizePath(in); got != want {
+			t.Errorf("NormalizePath(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
