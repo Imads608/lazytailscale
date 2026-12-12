@@ -1,5 +1,7 @@
 # lazytailscale
 
+![lazytailscale logo](assets/logo.png)
+
 A keyboard-driven terminal UI for Tailscale, in the spirit of lazygit and lazydocker.
 
 ![layout](https://img.shields.io/badge/layout-lazygit--style%20panes-blue) ![license](https://img.shields.io/badge/license-MIT-green)
