@@ -1,5 +1,7 @@
 # lazytailscale
 
+![lazytailscale logo](assets/logo.png)
+
 A keyboard-driven terminal UI for Tailscale, in the spirit of lazygit and lazydocker.
 
 ![layout](https://img.shields.io/badge/layout-lazygit--style%20panes-blue) ![license](https://img.shields.io/badge/license-MIT-green)
@@ -39,7 +41,7 @@ A keyboard-driven terminal UI for Tailscale, in the spirit of lazygit and lazydo
 - **Peers:** online and offline peers, whether each path is direct or relayed, last-seen times and ping latency, with a `/` filter.
 - **Serve:** this device's Serve routes and their targets, with Funnel exposure highlighted.
 - **Accounts:** the current login. Loading every profile and switching accounts use elevation.
-- **Actions:** ping, SSH (the TUI suspends while the session runs), sending files with Taildrop, copying IPs or names, netcheck, connecting and disconnecting, setting or clearing an exit node, testing and opening Serve routes, disabling a route, and switching accounts.
+- **Actions:** ping, SSH (the TUI suspends while the session runs), sending files with Taildrop (via an in-TUI file browser with `/` filter, `Tab`-completed path entry, or drag-and-drop), copying IPs or names, netcheck, connecting and disconnecting, setting or clearing an exit node, testing and opening Serve routes, disabling a route, and switching accounts.
 - **Command log:** every command that runs, with its result. Failures include the command's error output.
 
 ## Install

@@ -593,13 +593,29 @@ func (m *Model) renderPopup() string {
 			}
 		}
 		lines = append(lines, "", hints("y", "run", "esc", "back"))
+	case popFile:
+		lines = m.renderFilePicker(p.picker, in)
 	case popInput:
 		lines = append(lines, wrap(p.spec.Prompt, in)...)
-		lines = append(lines, "", p.input.View())
-		if p.inputErr != "" {
-			lines = append(lines, stFail.Render(p.inputErr))
+		if p.spec.Kind == actions.InputFile && p.baseDir != "" {
+			lines = append(lines, stDim.Render(pad("Dir: "+shortPath(p.baseDir, p.homeDir), in)))
 		}
-		lines = append(lines, "", hints("enter", "continue", "esc", "cancel"))
+		lines = append(lines, "", p.input.View())
+		switch {
+		case p.inputErr != "":
+			for _, l := range wrap(p.inputErr, in) {
+				lines = append(lines, stFail.Render(l))
+			}
+		case p.tabNotice != "":
+			lines = append(lines, stDim.Render(p.tabNotice))
+		case len(p.tabMatches) > 0:
+			lines = append(lines, renderTabMatches(p.tabMatches, p.tabIdx, in))
+		}
+		if p.spec.Kind == actions.InputFile {
+			lines = append(lines, "", hints("tab", "complete", "enter", "continue", "esc", "back"))
+		} else {
+			lines = append(lines, "", hints("enter", "continue", "esc", "cancel"))
+		}
 	}
 	body := make([]string, len(lines))
 	for i, l := range lines {
@@ -607,6 +623,98 @@ func (m *Model) renderPopup() string {
 	}
 	h := min(len(body)+2, m.h-2)
 	return box(" "+title+" ", body, w, h, true)
+}
+
+func (m *Model) renderFilePicker(fp *filePicker, in int) []string {
+	var lines []string
+	dirLabel := shortPath(fp.dir, fp.home)
+	var meta string
+	if fp.filter != "" && !fp.filtering {
+		meta += " /" + fp.filter
+	}
+	if fp.showHidden {
+		meta += " [hidden]"
+	}
+	header := stBold.Render(pad(dirLabel, max(8, in-width(meta))))
+	if meta != "" {
+		header += stDim.Render(meta)
+	}
+	lines = append(lines, header)
+	if fp.filtering {
+		fp.filterIn.SetWidth(max(10, in-4))
+		lines = append(lines, fp.filterIn.View())
+	}
+	lines = append(lines, "")
+
+	overhead := 4
+	if fp.filtering {
+		overhead++
+	}
+	if fp.err != "" {
+		overhead++
+	}
+	listRows := max(3, min(14, max(6, m.h-4)-overhead))
+
+	vis := fp.visible()
+	if len(vis) == 0 {
+		msg := "empty directory"
+		if fp.filter != "" {
+			msg = "no files match /" + fp.filter
+		}
+		lines = append(lines, stDim.Render(msg))
+	} else {
+		const sizeW = 9
+		nameW := max(10, in-sizeW-1)
+		entryLines := make([]string, 0, len(vis))
+		cur := max(0, min(fp.cursor, len(vis)-1))
+		for i, e := range vis {
+			var plain, styled string
+			if e.isDir {
+				name := e.name + "/"
+				plain = pad(name, nameW) + " " + rpad("dir", sizeW)
+				styled = stAccent.Render(pad(name, nameW)) + " " + stDim.Render(rpad("dir", sizeW))
+			} else {
+				sz := actions.Bytes(e.size)
+				plain = pad(e.name, nameW) + " " + rpad(sz, sizeW)
+				styled = pad(e.name, nameW) + " " + stDim.Render(rpad(sz, sizeW))
+			}
+			entryLines = append(entryLines, row(plain, styled, in, i == cur, true))
+		}
+		lines = append(lines, window(entryLines, cur, listRows)...)
+	}
+
+	if fp.err != "" {
+		lines = append(lines, stFail.Render(pad(fp.err, in)))
+	}
+	if fp.filtering {
+		lines = append(lines, "", hints("enter", "apply", "esc", "clear"))
+	} else {
+		lines = append(lines, "", hints("enter", "pick", "h", "up", "/", "filter", "i", "path", ".", "dot", "esc", "back"))
+	}
+	return lines
+}
+
+func renderTabMatches(matches []string, active, in int) string {
+	const limit = 6
+	start := 0
+	if active >= limit {
+		start = min(active-limit+1, len(matches)-limit)
+	}
+	end := min(len(matches), start+limit)
+	shown := matches[start:end]
+	extra := len(matches) - len(shown)
+	parts := make([]string, 0, len(shown)+1)
+	for i, m := range shown {
+		if start+i == active {
+			parts = append(parts, stKey.Render(m))
+		} else {
+			parts = append(parts, stDim.Render(m))
+		}
+	}
+	if extra > 0 {
+		parts = append(parts, stDim.Render(fmt.Sprintf("(+%d more)", extra)))
+	}
+	return pad(strings.Join(parts, "  "), in)
 }
 
 func styledKV(label, value string, w int, st lipgloss.Style) []string {
