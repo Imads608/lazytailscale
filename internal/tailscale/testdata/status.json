@@ -1,0 +1,93 @@
+{
+  "Version": "1.102.3-tabc123-gdef456",
+  "TUN": true,
+  "BackendState": "Running",
+  "HaveNodeKey": true,
+  "TailscaleIPs": ["100.80.0.10", "fd7a:115c:a1e0::a"],
+  "Self": {
+    "ID": "nSELF1CNTRL",
+    "HostName": "desktop",
+    "DNSName": "desktop.tail1234.ts.net.",
+    "OS": "linux",
+    "UserID": 1,
+    "TailscaleIPs": ["100.80.0.10", "fd7a:115c:a1e0::a"],
+    "Online": true,
+    "Active": false,
+    "TaildropTarget": 0,
+    "KeyExpiry": "2027-02-11T10:00:00Z"
+  },
+  "Health": ["Some peers are advertising routes but --accept-routes is false"],
+  "MagicDNSSuffix": "tail1234.ts.net",
+  "CurrentTailnet": {"Name": "user@example.com", "MagicDNSSuffix": "tail1234.ts.net", "MagicDNSEnabled": true},
+  "Peer": {
+    "nodekey:aaaa": {
+      "ID": "nPI2CNTRL",
+      "HostName": "raspberrypi",
+      "DNSName": "raspberrypi.tail1234.ts.net.",
+      "OS": "linux",
+      "UserID": 1,
+      "TailscaleIPs": ["100.80.0.20", "fd7a:115c:a1e0::14"],
+      "CurAddr": "192.168.1.20:41641",
+      "Relay": "sea",
+      "RxBytes": 1900000000,
+      "TxBytes": 420000000,
+      "LastSeen": "0001-01-01T00:00:00Z",
+      "Online": true,
+      "Active": true,
+      "ExitNode": false,
+      "ExitNodeOption": true,
+      "TaildropTarget": 1,
+      "KeyExpiry": "2027-01-01T00:00:00Z"
+    },
+    "nodekey:bbbb": {
+      "ID": "nPHONE3CNTRL",
+      "HostName": "pixel",
+      "DNSName": "pixel.tail1234.ts.net.",
+      "OS": "android",
+      "UserID": 1,
+      "TailscaleIPs": ["100.80.0.30", "fd7a:115c:a1e0::1e"],
+      "CurAddr": "",
+      "Relay": "sea",
+      "RxBytes": 88000000,
+      "TxBytes": 610000000,
+      "Online": true,
+      "Active": true,
+      "TaildropTarget": 1
+    },
+    "nodekey:cccc": {
+      "ID": "nLAPTOP4CNTRL",
+      "HostName": "work-laptop",
+      "DNSName": "work-laptop.tail1234.ts.net.",
+      "OS": "macOS",
+      "UserID": 2,
+      "TailscaleIPs": ["100.80.0.40"],
+      "Relay": "sfo",
+      "LastSeen": "2026-09-21T08:00:00Z",
+      "Online": false,
+      "Active": false,
+      "TaildropTarget": 5
+    },
+    "nodekey:dddd": {
+      "ID": "nEXIT5CNTRL",
+      "HostName": "exit-ca",
+      "DNSName": "exit-ca.tail1234.ts.net.",
+      "OS": "linux",
+      "UserID": 3,
+      "Tags": ["tag:exit"],
+      "TailscaleIPs": ["100.80.0.50", "fd7a:115c:a1e0::32"],
+      "CurAddr": "203.0.113.7:41641",
+      "Relay": "tor",
+      "Online": true,
+      "Active": true,
+      "ExitNode": true,
+      "ExitNodeOption": true,
+      "TaildropTarget": 9,
+      "NoFileSharingReason": "owned by a different user"
+    }
+  },
+  "User": {
+    "1": {"ID": 1, "LoginName": "user@example.com", "DisplayName": "User"},
+    "2": {"ID": 2, "LoginName": "colleague@example.com", "DisplayName": "Colleague"},
+    "3": {"ID": 3, "LoginName": "tagged-devices", "DisplayName": "Tagged Devices"}
+  }
+}

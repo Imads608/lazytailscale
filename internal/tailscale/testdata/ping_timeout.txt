@@ -1,0 +1,2 @@
+ping "100.80.0.40" timed out
+ping "100.80.0.40" timed out

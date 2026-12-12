@@ -1,0 +1,14 @@
+
+Report:
+	* Time: 2026-09-24 23:00:00.000000000-07:00
+	* UDP: true
+	* IPv4: yes, 198.51.100.9:37781
+	* IPv6: no, but OS has support
+	* MappingVariesByDestIP: false
+	* PortMapping: UPnP, NAT-PMP
+	* Nearest DERP: Seattle
+	* DERP latency:
+		- sea: 4ms     (Seattle)
+		- sfo: 21.6ms  (San Francisco)
+		- tor: 56.7ms  (Toronto)
+		- sin:         (Singapore)
