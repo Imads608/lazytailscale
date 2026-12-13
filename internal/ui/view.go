@@ -34,6 +34,7 @@ func (m *Model) render() string {
 		m.peersPanel(l.leftW, l.peersH),
 		m.servePanel(l.leftW, l.serveH),
 		m.accountsPanel(l.leftW, l.acctH),
+		m.inboxPanel(l.leftW, l.inboxH),
 	)
 	right := lipgloss.JoinVertical(lipgloss.Left,
 		m.detailsPanel(l.rightW, l.detH),
@@ -49,25 +50,30 @@ func (m *Model) render() string {
 }
 
 type layout struct {
-	leftW, rightW                  int
-	statusH, peersH, serveH, acctH int
-	detH, logH                     int
+	leftW, rightW                          int
+	statusH, peersH, serveH, acctH, inboxH int
+	detH, logH                             int
 }
 
 func (m *Model) layout(avail int) layout {
 	l := layout{leftW: max(30, min(50, m.w*38/100)), statusH: 6}
 	l.rightW = m.w - l.leftW
-	capRows := max(1, (avail-l.statusH)/5)
+	capRows := max(1, (avail-l.statusH)/6)
 	acctRows := len(m.accountItems())
 	if !m.accountsLoaded {
 		acctRows++
 	}
 	l.serveH = min(max(1, len(m.snap.Serve)), capRows) + 2
 	l.acctH = min(max(1, acctRows), capRows) + 2
-	l.peersH = avail - l.statusH - l.serveH - l.acctH
+	l.inboxH = min(max(1, len(m.inbox)), capRows) + 2
+	l.peersH = avail - l.statusH - l.serveH - l.acctH - l.inboxH
 	if l.peersH < 5 {
-		l.serveH, l.acctH = 3, 3
-		l.peersH = avail - l.statusH - 6
+		l.serveH, l.acctH, l.inboxH = 3, 3, 3
+		l.peersH = avail - l.statusH - 9
+	}
+	if l.peersH < 3 {
+		l.statusH = max(3, avail-12)
+		l.peersH = avail - l.statusH - 9
 	}
 	l.logH = max(5, min(12, avail/3))
 	l.detH = avail - l.logH
@@ -263,6 +269,36 @@ func (m *Model) accountsPanel(w, h int) string {
 	return box(m.title(pAccounts, ""), window(lines, m.cursor[pAccounts], h-2), w, h, m.focus == pAccounts)
 }
 
+func (m *Model) inboxPanel(w, h int) string {
+	iw := w - 2
+	var extra string
+	if m.inboxLoaded && len(m.inbox) > 0 {
+		extra = fmt.Sprintf(" %d", len(m.inbox))
+	}
+	var lines []string
+	const sizeW = 8
+	nameW := max(8, iw-sizeW-1)
+	for i, f := range m.inbox {
+		sz := actions.Bytes(f.Size)
+		plain := pad(f.Name, nameW) + " " + rpad(sz, sizeW)
+		styled := pad(f.Name, nameW) + " " + stDim.Render(rpad(sz, sizeW))
+		lines = append(lines, row(plain, styled, iw, i == m.cursor[pInbox], m.focus == pInbox))
+	}
+	if len(lines) == 0 {
+		msg := ""
+		switch {
+		case !m.loaded:
+			msg = ""
+		case !m.inboxLoaded:
+			msg = "I check inbox"
+		default:
+			msg = "no files waiting"
+		}
+		lines = []string{stDim.Render(msg)}
+	}
+	return box(m.title(pInbox, extra), window(lines, m.cursor[pInbox], h-2), w, h, m.focus == pInbox)
+}
+
 // --- details ------------------------------------------------------------------
 
 func (m *Model) detailsPanel(w, h int) string {
@@ -288,6 +324,8 @@ func (m *Model) detailsPanel(w, h int) string {
 		}
 	case m.focus == pAccounts:
 		d = m.accountDetails(dw)
+	case m.focus == pInbox:
+		d = m.inboxDetails(dw)
 	}
 	if len(acts) > 0 {
 		pairs := []string{"enter", "actions"}
@@ -306,7 +344,7 @@ func (m *Model) detailsPanel(w, h int) string {
 	for i := range d {
 		d[i] = " " + d[i]
 	}
-	title := [numPanels]string{"Status", "Peer", "Serve route", "Account"}[m.focus]
+	title := [numPanels]string{"Status", "Peer", "Serve route", "Account", "Inbox"}[m.focus]
 	if name != "" {
 		title += " · " + name
 	}
@@ -352,6 +390,9 @@ func (m *Model) statusDetails(w int) []string {
 	}
 	if s.ServeErr != "" {
 		add("Serve", "unreadable: "+s.ServeErr)
+	}
+	if m.inboxLoaded && len(m.inbox) > 0 {
+		d = append(d, kvStyled("Inbox", stAccent.Render(fmt.Sprintf("%d file%s waiting", len(m.inbox), plural(len(m.inbox))))))
 	}
 	d = append(d, "")
 	nc := m.netcheck
@@ -496,6 +537,29 @@ func (m *Model) accountDetails(w int) []string {
 	return d
 }
 
+func (m *Model) inboxDetails(w int) []string {
+	if !m.inboxLoaded {
+		var d []string
+		for _, l := range wrap("Checking the Taildrop inbox needs root unless you are a Tailscale operator. Press I to check for waiting files; lazytailscale shows the exact command first.", w) {
+			d = append(d, stDim.Render(l))
+		}
+		return d
+	}
+	if len(m.inbox) == 0 {
+		return []string{stDim.Render("No Taildrop files are waiting on this device."), "", stDim.Render("Press I to refresh the inbox.")}
+	}
+	f := m.inbox[min(m.cursor[pInbox], len(m.inbox)-1)]
+	d := []string{stBold.Render(f.Name), ""}
+	add := func(k, v string) { d = append(d, kv(k, v, w)...) }
+	add("Size", actions.Bytes(f.Size))
+	add("Status", "waiting in Taildrop inbox")
+	d = append(d, "")
+	for _, l := range wrap("Saving streams the file back to lazytailscale and writes it to your chosen folder as you, so the privileged process never opens your folder.", w) {
+		d = append(d, stDim.Render(l))
+	}
+	return d
+}
+
 // --- log and bar --------------------------------------------------------------
 
 func (m *Model) logPanel(w, h int) string {
@@ -577,6 +641,10 @@ func (m *Model) renderPopup() string {
 		title = "Plan · " + a.Label
 		command, runsAs := m.cfg.Exec.Describe(a)
 		lines = append(lines, styledKV("Command", command, in, stBold)...)
+		if a.FollowUp != nil {
+			nextCmd, _ := m.cfg.Exec.Describe(*a.FollowUp)
+			lines = append(lines, styledKV("Then", nextCmd, in, stBold)...)
+		}
 		lines = append(lines, styledKV("Runs as", runsAs, in, lipgloss.NewStyle())...)
 		lines = append(lines, styledKV("Effect", a.Effect, in, lipgloss.NewStyle())...)
 		if a.Risk != "" {
@@ -584,8 +652,11 @@ func (m *Model) renderPopup() string {
 		}
 		if a.Mode == actions.Elevated {
 			note := "Only this allowlisted operation is elevated; lazytailscale never makes you a Tailscale operator."
-			if m.cfg.Exec.Elev.Method == elevate.Sudo || m.cfg.Exec.Elev.Method == elevate.Doas {
-				note += " If a password is needed, the terminal is handed to " + string(m.cfg.Exec.Elev.Method) + " to ask for it."
+			switch m.cfg.Exec.Elev.Method {
+			case elevate.Sudo:
+				note += " If a password is needed, lazytailscale prompts for it here and passes it to sudo."
+			case elevate.Doas:
+				note += " If a password is needed, the terminal is handed to doas to ask for it."
 			}
 			lines = append(lines, "")
 			for _, l := range wrap(note, in) {
@@ -593,11 +664,29 @@ func (m *Model) renderPopup() string {
 			}
 		}
 		lines = append(lines, "", hints("y", "run", "esc", "back"))
+	case popPassword:
+		a := p.plan
+		command, runsAs := m.cfg.Exec.Describe(a)
+		lines = append(lines, styledKV("Command", command, in, stBold)...)
+		lines = append(lines, styledKV("Runs as", runsAs, in, lipgloss.NewStyle())...)
+		lines = append(lines, "")
+		if p.busy {
+			lines = append(lines, stDim.Render("Authenticating…"))
+		} else {
+			lines = append(lines, p.input.View())
+			if p.inputErr != "" {
+				for _, l := range wrap(p.inputErr, in) {
+					lines = append(lines, stFail.Render(l))
+				}
+			}
+			lines = append(lines, "", hints("enter", "authenticate", "ctrl+t", "terminal prompt", "esc", "cancel"))
+		}
 	case popFile:
 		lines = m.renderFilePicker(p.picker, in)
 	case popInput:
+		isPath := p.spec.Kind == actions.InputFile || p.spec.Kind == actions.InputDir
 		lines = append(lines, wrap(p.spec.Prompt, in)...)
-		if p.spec.Kind == actions.InputFile && p.baseDir != "" {
+		if isPath && p.baseDir != "" {
 			lines = append(lines, stDim.Render(pad("Dir: "+shortPath(p.baseDir, p.homeDir), in)))
 		}
 		lines = append(lines, "", p.input.View())
@@ -611,7 +700,7 @@ func (m *Model) renderPopup() string {
 		case len(p.tabMatches) > 0:
 			lines = append(lines, renderTabMatches(p.tabMatches, p.tabIdx, in))
 		}
-		if p.spec.Kind == actions.InputFile {
+		if isPath {
 			lines = append(lines, "", hints("tab", "complete", "enter", "continue", "esc", "back"))
 		} else {
 			lines = append(lines, "", hints("enter", "continue", "esc", "cancel"))
@@ -659,7 +748,11 @@ func (m *Model) renderFilePicker(fp *filePicker, in int) []string {
 	if len(vis) == 0 {
 		msg := "empty directory"
 		if fp.filter != "" {
-			msg = "no files match /" + fp.filter
+			if fp.dirOnly {
+				msg = "no folders match /" + fp.filter
+			} else {
+				msg = "no files match /" + fp.filter
+			}
 		}
 		lines = append(lines, stDim.Render(msg))
 	} else {
@@ -669,11 +762,16 @@ func (m *Model) renderFilePicker(fp *filePicker, in int) []string {
 		cur := max(0, min(fp.cursor, len(vis)-1))
 		for i, e := range vis {
 			var plain, styled string
-			if e.isDir {
+			switch {
+			case e.saveHere:
+				label := ". (save in this folder)"
+				plain = pad(label, nameW) + " " + rpad("here", sizeW)
+				styled = stOK.Render(pad(label, nameW)) + " " + stDim.Render(rpad("here", sizeW))
+			case e.isDir:
 				name := e.name + "/"
 				plain = pad(name, nameW) + " " + rpad("dir", sizeW)
 				styled = stAccent.Render(pad(name, nameW)) + " " + stDim.Render(rpad("dir", sizeW))
-			} else {
+			default:
 				sz := actions.Bytes(e.size)
 				plain = pad(e.name, nameW) + " " + rpad(sz, sizeW)
 				styled = pad(e.name, nameW) + " " + stDim.Render(rpad(sz, sizeW))
@@ -686,9 +784,12 @@ func (m *Model) renderFilePicker(fp *filePicker, in int) []string {
 	if fp.err != "" {
 		lines = append(lines, stFail.Render(pad(fp.err, in)))
 	}
-	if fp.filtering {
+	switch {
+	case fp.filtering:
 		lines = append(lines, "", hints("enter", "apply", "esc", "clear"))
-	} else {
+	case fp.dirOnly:
+		lines = append(lines, "", hints("enter", "open/save", "s", "save here", "h", "up", "/", "filter", "i", "path", "esc", "back"))
+	default:
 		lines = append(lines, "", hints("enter", "pick", "h", "up", "/", "filter", "i", "path", ".", "dot", "esc", "back"))
 	}
 	return lines
@@ -734,16 +835,16 @@ func helpLines() []string {
 	section := func(s string) string { return stAccent.Render(s) }
 	return []string{
 		section("Navigation"),
-		hints("tab / shift+tab", "next / previous panel", "1-4", "jump to panel"),
+		hints("tab / shift+tab", "next / previous panel", "1-5", "jump to panel"),
 		hints("j k", "move", "g G", "top / bottom", "pgup pgdn", "page"),
 		hints("/", "filter peers", "esc", "clear filter", "r", "refresh now"),
 		"",
 		section("Actions"),
 		hints("enter", "action menu for the selection"),
-		hints("p", "ping", "s", "ssh", "f", "send file", "e / x", "set / clear exit node"),
+		hints("p", "ping", "s", "ssh / receive file", "f", "send file", "e / x", "set / clear exit node"),
 		hints("c / C", "copy IP / DNS name", "n", "netcheck", "u / d", "connect / disconnect"),
-		hints("t", "test route", "o", "open route", "D", "disable route"),
-		hints("L", "load accounts", "w", "switch account"),
+		hints("t", "test route", "o", "open route", "D", "disable route / delete inbox"),
+		hints("L", "load accounts", "w", "switch account", "I", "check inbox", "S", "save copy"),
 		"",
 		stDim.Render("Changes and root operations always show a plan first; press y to run."),
 		"",

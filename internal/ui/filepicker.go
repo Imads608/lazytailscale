@@ -12,15 +12,17 @@ import (
 )
 
 type fileEntry struct {
-	name  string
-	path  string
-	isDir bool
-	size  int64
+	name     string
+	path     string
+	isDir    bool
+	saveHere bool
+	size     int64
 }
 
 type filePicker struct {
 	dir        string
 	home       string
+	dirOnly    bool
 	entries    []fileEntry
 	cursor     int
 	showHidden bool
@@ -31,13 +33,29 @@ type filePicker struct {
 }
 
 func newFilePicker(startDir string, showHidden bool) *filePicker {
+	return newPicker(startDir, showHidden, false)
+}
+
+func newDirPicker(startDir string, showHidden bool) *filePicker {
+	return newPicker(startDir, showHidden, true)
+}
+
+func newPicker(startDir string, showHidden, dirOnly bool) *filePicker {
 	home, _ := os.UserHomeDir()
+	placeholder := "filter files"
+	if dirOnly {
+		placeholder = "filter folders"
+	}
 	fp := &filePicker{
 		home:       home,
+		dirOnly:    dirOnly,
 		showHidden: showHidden,
-		filterIn:   newInput("/", "filter files"),
+		filterIn:   newInput("/", placeholder),
 	}
 	candidates := []string{startDir}
+	if dirOnly && home != "" {
+		candidates = append(candidates, filepath.Join(home, "Downloads"))
+	}
 	if cwd, err := os.Getwd(); err == nil {
 		candidates = append(candidates, cwd)
 	}
@@ -83,7 +101,11 @@ func (fp *filePicker) load(dir, selectName string) error {
 		var size int64
 		if typ&os.ModeSymlink != 0 {
 			info, err := os.Stat(full)
-			if err == nil {
+			if err != nil {
+				if fp.dirOnly {
+					continue
+				}
+			} else {
 				if !info.IsDir() && !info.Mode().IsRegular() {
 					continue
 				}
@@ -100,6 +122,9 @@ func (fp *filePicker) load(dir, selectName string) error {
 				}
 			}
 		}
+		if fp.dirOnly && !isDir {
+			continue
+		}
 		entries = append(entries, fileEntry{name: name, path: full, isDir: isDir, size: size})
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -112,6 +137,9 @@ func (fp *filePicker) load(dir, selectName string) error {
 		}
 		return entries[i].name < entries[j].name
 	})
+	if fp.dirOnly {
+		entries = append([]fileEntry{{name: ".", path: abs, isDir: true, saveHere: true}}, entries...)
+	}
 
 	fp.dir = abs
 	fp.entries = entries
@@ -139,6 +167,9 @@ func (fp *filePicker) visible() []fileEntry {
 	q := strings.ToLower(fp.filter)
 	out := make([]fileEntry, 0, len(fp.entries))
 	for _, e := range fp.entries {
+		if e.saveHere {
+			continue
+		}
 		if strings.Contains(strings.ToLower(e.name), q) {
 			out = append(out, e)
 		}
@@ -232,7 +263,7 @@ func resolvePath(raw, baseDir, home string) (resolved string, isDir bool) {
 }
 
 // completePath performs shell-style filesystem completion for Tab in path input.
-func completePath(raw, baseDir, home string) (completed, displayDir string, matches []string, notice string) {
+func completePath(raw, baseDir, home string, dirOnly bool) (completed, displayDir string, matches []string, notice string) {
 	if raw == "~" {
 		return "~/", "~/", nil, ""
 	}
@@ -295,7 +326,12 @@ func completePath(raw, baseDir, home string) (completed, displayDir string, matc
 					continue
 				}
 				isDir = info.IsDir()
+			} else if dirOnly {
+				continue
 			}
+		}
+		if dirOnly && !isDir {
+			continue
 		}
 		item := name
 		if isDir {

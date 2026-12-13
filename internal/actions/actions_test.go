@@ -51,11 +51,14 @@ func TestMutatingAndElevatedActionsRequireConfirmation(t *testing.T) {
 	}
 	all = append(all, Serve(c, tailscale.ServeRoute{Proto: "https", Host: "h", Port: 443, Path: "/", Target: "x"})...)
 	all = append(all, Account(c, tailscale.Account{ID: "c3d4", Login: "u@w", Tailnet: "w"})...)
+	all = append(all, LoadInbox())
+	all = append(all, InboxFile(c, tailscale.WaitingFile{Name: "report.pdf", Size: 1200})...)
 	for _, a := range all {
 		if a.Mode == Elevated && (!a.Confirm || !a.Op.Valid()) {
 			t.Errorf("%s: elevated actions must confirm and carry a valid op", a.Label)
 		}
-		if a.Mode == Elevated && a.Op.Name() != "list-accounts" && !a.Refresh {
+		if a.Mode == Elevated && a.Op.Name() != "list-accounts" && a.Op.Name() != "list-inbox" &&
+			a.Op.Name() != "delete-inbox-file" && !a.Refresh {
 			t.Errorf("%s: state-changing actions must refresh afterwards", a.Label)
 		}
 	}
@@ -227,6 +230,58 @@ func TestAccountActions(t *testing.T) {
 	}
 	if bad := byKey(Account(c, tailscale.Account{ID: "--bad"})); bad["w"].Disabled == "" {
 		t.Fatal("invalid account ids must disable switching")
+	}
+}
+
+func TestInboxFileActionsAndUniqueDest(t *testing.T) {
+	c := Context{Snap: snap(t)}
+	acts := byKey(InboxFile(c, tailscale.WaitingFile{Name: "report #1.pdf", Size: 2048}))
+	if acts["s"].Input == nil || acts["s"].Input.Kind != InputDir {
+		t.Fatalf("receive should ask for a folder: %+v", acts["s"])
+	}
+	if acts["S"].Input == nil || acts["S"].Input.Kind != InputDir {
+		t.Fatalf("save copy should ask for a folder: %+v", acts["S"])
+	}
+	if strings.Join(acts["D"].Op.Args(), " ") != "debug localapi DELETE /localapi/v0/files/report%20%231.pdf" || !acts["D"].Confirm {
+		t.Fatalf("delete = %+v", acts["D"])
+	}
+	if acts["I"].Op.Name() != "list-inbox" {
+		t.Fatalf("refresh = %+v", acts["I"])
+	}
+
+	dir := t.TempDir()
+	recv, err := acts["s"].Input.Complete(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDest := filepath.Join(dir, "report #1.pdf")
+	if recv.Mode != Elevated || !recv.Confirm || !recv.Long || recv.StdoutFile != wantDest ||
+		strings.Join(recv.Op.Args(), " ") != "debug localapi GET /localapi/v0/files/report%20%231.pdf" ||
+		recv.FollowUp == nil || recv.FollowUp.Op.Name() != "delete-inbox-file" {
+		t.Fatalf("receive plan = %+v", recv)
+	}
+
+	// Existing file causes non-clobbering rename in the plan.
+	if err := os.WriteFile(wantDest, []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	copyAct, err := acts["S"].Input.Complete("'" + dir + "'\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if copyAct.StdoutFile != filepath.Join(dir, "report #1 (1).pdf") || copyAct.FollowUp != nil || !strings.Contains(copyAct.Effect, "renamed") {
+		t.Fatalf("save copy plan = %+v", copyAct)
+	}
+
+	// Invalid file names disable save and delete.
+	bad := byKey(InboxFile(c, tailscale.WaitingFile{Name: "../evil"}))
+	if bad["s"].Disabled == "" || bad["S"].Disabled == "" || bad["D"].Disabled == "" {
+		t.Fatalf("invalid file name must disable actions: %+v", bad)
+	}
+	for _, badDir := range []string{"", wantDest, filepath.Join(dir, "missing")} {
+		if _, err := acts["s"].Input.Complete(badDir); err == nil {
+			t.Errorf("Complete(%q) should fail", badDir)
+		}
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 type Source interface {
 	Snapshot(ctx context.Context) (tailscale.Snapshot, error)
 	Accounts(ctx context.Context) ([]tailscale.Account, error)
+	Inbox(ctx context.Context) ([]tailscale.WaitingFile, error)
 }
 
 type Config struct {
@@ -41,10 +42,11 @@ const (
 	pPeers
 	pServe
 	pAccounts
+	pInbox
 	numPanels
 )
 
-var panelTitles = [numPanels]string{"Status", "Peers", "Serve", "Accounts"}
+var panelTitles = [numPanels]string{"Status", "Peers", "Serve", "Accounts", "Inbox"}
 
 type entryKind int
 
@@ -69,6 +71,7 @@ const (
 	popPlan
 	popInput
 	popFile
+	popPassword
 	popHelp
 )
 
@@ -92,6 +95,7 @@ type popup struct {
 	input      textinput.Model
 	spec       *actions.Input
 	inputErr   string
+	busy       bool
 	picker     *filePicker
 	baseDir    string
 	homeDir    string
@@ -111,6 +115,10 @@ type accountsMsg struct {
 	accounts []tailscale.Account
 	err      error
 }
+type inboxMsg struct {
+	files []tailscale.WaitingFile
+	err   error
+}
 
 // Model is the root Bubble Tea model.
 type Model struct {
@@ -128,6 +136,9 @@ type Model struct {
 	pings          map[string]tailscale.Ping
 	accounts       []tailscale.Account
 	accountsLoaded bool
+	inbox          []tailscale.WaitingFile
+	inboxLoaded    bool
+	inboxAutoPoll  bool
 
 	focus  panel
 	cursor [numPanels]int
@@ -138,6 +149,7 @@ type Model struct {
 	filterIn  textinput.Model
 
 	fileDir    string
+	saveDir    string
 	showHidden bool
 
 	log     []logEntry
@@ -168,7 +180,7 @@ func newInput(prompt, placeholder string) textinput.Model {
 }
 
 func (m *Model) Init() tea.Cmd {
-	return tea.Batch(m.fetch(), m.quietAccounts())
+	return tea.Batch(m.fetch(), m.quietAccounts(), m.quietInbox())
 }
 
 func (m *Model) fetch() tea.Cmd {
@@ -205,6 +217,16 @@ func (m *Model) quietAccounts() tea.Cmd {
 	}
 }
 
+func (m *Model) quietInbox() tea.Cmd {
+	src := m.cfg.Source
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		files, err := src.Inbox(ctx)
+		return inboxMsg{files: files, err: err}
+	}
+}
+
 func (m *Model) addLog(kind entryKind, text string, detail ...string) {
 	m.log = append(m.log, logEntry{at: m.cfg.Now(), kind: kind, text: text, detail: detail})
 	if len(m.log) > 500 {
@@ -228,11 +250,30 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.resync()
 			m.reconcilePopup()
 		}
+	case inboxMsg:
+		if msg.err == nil {
+			m.inbox, m.inboxLoaded, m.inboxAutoPoll = msg.files, true, true
+			m.resync()
+			m.reconcilePopup()
+		}
 	case resultMsg:
+		if m.pop != nil && m.pop.kind == popPassword {
+			m.pop.input.SetValue("")
+			m.pop = nil
+		}
 		return m, m.onResult(msg)
 	case needsAuthMsg:
+		if !msg.terminal && m.cfg.Exec.Elev.CanPromptInline() {
+			return m, m.openPasswordPrompt(msg.action, "")
+		}
+		if m.pop != nil && m.pop.kind == popPassword {
+			m.pop.input.SetValue("")
+			m.pop = nil
+		}
 		m.addLog(eInfo, fmt.Sprintf("%s needs your password; handing over the terminal", m.cfg.Exec.Elev.Method))
 		return m, m.cfg.Exec.Interactive(msg.action)
+	case authRetryMsg:
+		return m, m.openPasswordPrompt(msg.action, msg.err)
 	case tea.PasteMsg:
 		return m, m.routeToInput(msg)
 	case tea.KeyPressMsg:
@@ -266,6 +307,9 @@ func (m *Model) onSnapshot(msg snapshotMsg) tea.Cmd {
 	m.snap, m.loaded = msg.snap, true
 	m.resync()
 	m.reconcilePopup()
+	if m.inboxAutoPoll {
+		return tea.Batch(next(), m.quietInbox())
+	}
 	return next()
 }
 
@@ -324,6 +368,46 @@ func (m *Model) onResult(msg resultMsg) tea.Cmd {
 		m.resync()
 		m.reconcilePopup()
 		m.addLog(eOK, a.Label+": done")
+	case actions.KindInbox:
+		if msg.err != nil {
+			m.addLog(eFail, "check inbox: "+errText(msg), stderrLines(msg)...)
+			break
+		}
+		files, err := tailscale.ParseWaitingFiles(msg.stdout)
+		if err != nil {
+			m.addLog(eFail, "check inbox: "+err.Error())
+			break
+		}
+		m.inbox, m.inboxLoaded = files, true
+		m.resync()
+		m.reconcilePopup()
+		if len(files) == 0 {
+			m.addLog(eOK, "inbox: no files waiting")
+		} else {
+			m.addLog(eOK, fmt.Sprintf("inbox: %d file%s waiting", len(files), plural(len(files))))
+		}
+	case actions.KindReceive:
+		if msg.err != nil {
+			m.addLog(eFail, a.Label+": "+errText(msg), stderrLines(msg)...)
+			break
+		}
+		note := msg.note
+		if note == "" {
+			note = "done"
+		}
+		m.addLog(eOK, a.Label+": "+note)
+		if a.FollowUp != nil {
+			return m.start(*a.FollowUp)
+		}
+	case actions.KindDeleteInbox:
+		if msg.err != nil {
+			m.addLog(eFail, a.Label+": "+errText(msg), stderrLines(msg)...)
+			break
+		}
+		m.removeInboxFile(a.Subject)
+		m.resync()
+		m.reconcilePopup()
+		m.addLog(eOK, a.Label+": removed "+a.Subject)
 	default:
 		if msg.err != nil {
 			m.addLog(eFail, a.Label+": "+errText(msg), stderrLines(msg)...)
@@ -344,34 +428,58 @@ func (m *Model) onResult(msg resultMsg) tea.Cmd {
 	return nil
 }
 
+func (m *Model) removeInboxFile(name string) {
+	kept := m.inbox[:0]
+	for _, f := range m.inbox {
+		if f.Name != name {
+			kept = append(kept, f)
+		}
+	}
+	m.inbox = kept
+}
+
+// cleanStderrLines returns non-empty trimmed stderr lines, skipping the
+// diagnostic banners printed by `tailscale debug localapi`.
+func cleanStderrLines(stderr []byte) []string {
+	var out []string
+	for _, l := range strings.Split(string(stderr), "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || strings.HasPrefix(l, "# doing request ") || strings.HasPrefix(l, "# Response status ") {
+			continue
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
 func errText(msg resultMsg) string {
-	if line := run.FirstLine(string(msg.stderr)); line != "" {
-		return line
+	var base string
+	if lines := cleanStderrLines(msg.stderr); len(lines) > 0 {
+		base = lines[0]
+	} else if msg.err != nil {
+		base = msg.err.Error()
+	} else {
+		base = "failed"
 	}
-	if msg.err != nil {
-		return msg.err.Error()
+	switch msg.action.Kind {
+	case actions.KindInbox, actions.KindReceive, actions.KindDeleteInbox:
+		if body := run.FirstLine(string(msg.stdout)); body != "" && !strings.Contains(base, body) {
+			return base + ": " + body
+		}
 	}
-	return "failed"
+	return base
 }
 
 // stderrLines returns stderr lines after the first, which errText already shows.
 func stderrLines(msg resultMsg) []string {
-	var out []string
-	first := true
-	for _, l := range strings.Split(string(msg.stderr), "\n") {
-		if l = strings.TrimSpace(l); l == "" {
-			continue
-		}
-		if first {
-			first = false
-			continue
-		}
-		out = append(out, l)
-		if len(out) == 8 {
-			break
-		}
+	lines := cleanStderrLines(msg.stderr)
+	if len(lines) <= 1 {
+		return nil
 	}
-	return out
+	if len(lines) > 9 {
+		lines = lines[:9]
+	}
+	return lines[1:]
 }
 
 func netcheckSummary(nc tailscale.Netcheck) string {
@@ -443,6 +551,10 @@ func (m *Model) keys(p panel) []string {
 		for _, a := range m.accountItems() {
 			ks = append(ks, a.ID+"|"+a.Login)
 		}
+	case pInbox:
+		for _, f := range m.inbox {
+			ks = append(ks, f.Name)
+		}
 	}
 	return ks
 }
@@ -509,6 +621,18 @@ func (m *Model) selection() (string, []actions.Action) {
 		if c < len(items) {
 			return items[c].Label(), actions.Account(m.actx(), items[c])
 		}
+	case pInbox:
+		if !m.inboxLoaded {
+			return "", []actions.Action{actions.LoadInbox()}
+		}
+		if len(m.inbox) == 0 {
+			refresh := actions.LoadInbox()
+			refresh.Label = "Refresh inbox"
+			return "", []actions.Action{refresh}
+		}
+		if c < len(m.inbox) {
+			return m.inbox[c].Name, actions.InboxFile(m.actx(), m.inbox[c])
+		}
 	}
 	return "", nil
 }
@@ -533,7 +657,7 @@ func (m *Model) onKey(msg tea.KeyPressMsg) tea.Cmd {
 		m.focus = (m.focus + 1) % numPanels
 	case "shift+tab", "h", "left":
 		m.focus = (m.focus + numPanels - 1) % numPanels
-	case "1", "2", "3", "4":
+	case "1", "2", "3", "4", "5":
 		m.focus = panel(k[0] - '1')
 	case "j", "down":
 		m.move(1)
@@ -572,6 +696,9 @@ func (m *Model) onKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "enter", "space", " ":
 		name, acts := m.selection()
 		if len(acts) > 0 {
+			if name == "" {
+				name = panelTitles[m.focus]
+			}
 			m.pop = &popup{kind: popMenu, title: "Actions · " + name, acts: acts, ref: m.currentRef("")}
 		}
 	default:
@@ -636,6 +763,26 @@ func (m *Model) actionsFor(p panel, itemKey string) (string, []actions.Action, b
 				return a.Label(), actions.Account(m.actx(), a), true
 			}
 		}
+	case pInbox:
+		if !m.inboxLoaded {
+			if itemKey == "" {
+				return panelTitles[pInbox], []actions.Action{actions.LoadInbox()}, true
+			}
+			return "", nil, false
+		}
+		if len(m.inbox) == 0 {
+			if itemKey == "" {
+				refresh := actions.LoadInbox()
+				refresh.Label = "Refresh inbox"
+				return panelTitles[pInbox], []actions.Action{refresh}, true
+			}
+			return "", nil, false
+		}
+		for _, f := range m.inbox {
+			if f.Name == itemKey {
+				return f.Name, actions.InboxFile(m.actx(), f), true
+			}
+		}
 	}
 	return "", nil, false
 }
@@ -675,6 +822,12 @@ func (m *Model) planStillValid(p *popup) bool {
 }
 
 func samePlan(a, b actions.Action) bool {
+	if (a.FollowUp == nil) != (b.FollowUp == nil) {
+		return false
+	}
+	if a.FollowUp != nil && !samePlan(*a.FollowUp, *b.FollowUp) {
+		return false
+	}
 	return a.Label == b.Label &&
 		a.Key == b.Key &&
 		a.Kind == b.Kind &&
@@ -684,6 +837,7 @@ func samePlan(a, b actions.Action) bool {
 		slices.Equal(a.Op.Args(), b.Op.Args()) &&
 		slices.Equal(a.Argv, b.Argv) &&
 		a.StdinFile == b.StdinFile &&
+		a.StdoutFile == b.StdoutFile &&
 		a.Text == b.Text &&
 		a.URL == b.URL &&
 		a.Addr == b.Addr &&
@@ -818,11 +972,20 @@ func (m *Model) routeToInput(msg tea.Msg) tea.Cmd {
 			}
 			if isDir {
 				if err := fp.load(resolved, ""); err == nil {
-					m.fileDir = fp.dir
+					m.rememberPickerDir(fp)
 				}
 				return nil
 			}
+			if fp.dirOnly {
+				fp.err = resolved + " is not a folder"
+				return nil
+			}
 			return m.pickFile(m.pop, resolved, m.pop)
+		}
+	case m.pop != nil && m.pop.kind == popPassword:
+		if !m.pop.busy {
+			m.pop.input, cmd = m.pop.input.Update(msg)
+			m.pop.inputErr = ""
 		}
 	case m.pop != nil && m.pop.kind == popInput:
 		m.pop.input, cmd = m.pop.input.Update(msg)
@@ -849,9 +1012,14 @@ func (m *Model) trigger(a actions.Action, back *popup, ref planRef) tea.Cmd {
 			m.addLog(eInfo, a.Label+" is unavailable: "+a.Disabled)
 		}
 		return nil
-	case a.Input != nil && a.Input.Kind == actions.InputFile:
-		fp := newFilePicker(m.fileDir, m.showHidden)
-		m.fileDir = fp.dir
+	case a.Input != nil && (a.Input.Kind == actions.InputFile || a.Input.Kind == actions.InputDir):
+		var fp *filePicker
+		if a.Input.Kind == actions.InputDir {
+			fp = newDirPicker(m.saveDir, m.showHidden)
+		} else {
+			fp = newFilePicker(m.fileDir, m.showHidden)
+		}
+		m.rememberPickerDir(fp)
 		m.pop = &popup{kind: popFile, title: a.Input.Prompt, spec: a.Input, picker: fp, ref: ref, back: back}
 		return nil
 	case a.Input != nil:
@@ -868,12 +1036,24 @@ func (m *Model) trigger(a actions.Action, back *popup, ref planRef) tea.Cmd {
 	}
 }
 
+func (m *Model) rememberPickerDir(fp *filePicker) {
+	if fp.dirOnly {
+		m.saveDir = fp.dir
+	} else {
+		m.fileDir = fp.dir
+	}
+}
+
 func (m *Model) openPathInput(p *popup) tea.Cmd {
 	in := newInput("> ", p.spec.Placeholder)
 	in.SetWidth(max(10, min(m.w-12, 64)))
+	title := "Enter file path"
+	if p.spec.Kind == actions.InputDir {
+		title = "Enter destination folder"
+	}
 	m.pop = &popup{
 		kind:    popInput,
-		title:   "Enter file path",
+		title:   title,
 		spec:    p.spec,
 		input:   in,
 		ref:     p.ref,
@@ -898,10 +1078,64 @@ func (m *Model) pickFile(p *popup, val string, back *popup) tea.Cmd {
 	if a.StdinFile != "" {
 		m.fileDir = filepath.Dir(a.StdinFile)
 	}
+	if a.StdoutFile != "" {
+		m.saveDir = filepath.Dir(a.StdoutFile)
+	}
 	ref := p.ref
 	ref.inputValue = val
 	ref.snapLogin, ref.snapTailnet = m.snap.Login, m.snap.Tailnet
 	return m.trigger(a, back, ref)
+}
+
+func (m *Model) openPasswordPrompt(a actions.Action, errMsg string) tea.Cmd {
+	in := newInput("> ", "sudo password")
+	in.EchoMode = textinput.EchoPassword
+	in.EchoCharacter = '*'
+	in.SetWidth(max(10, min(m.w-12, 64)))
+	m.pop = &popup{
+		kind:     popPassword,
+		title:    "Authenticate · " + a.Label,
+		plan:     a,
+		input:    in,
+		inputErr: errMsg,
+	}
+	return m.pop.input.Focus()
+}
+
+func (m *Model) passwordKey(p *popup, msg tea.KeyPressMsg) tea.Cmd {
+	if p.busy {
+		return nil
+	}
+	switch msg.String() {
+	case "esc":
+		a := p.plan
+		p.input.SetValue("")
+		m.pop = nil
+		m.running = max(0, m.running-1)
+		m.addLog(eInfo, a.Label+": authentication cancelled")
+		return nil
+	case "ctrl+t":
+		a := p.plan
+		p.input.SetValue("")
+		m.pop = nil
+		m.addLog(eInfo, fmt.Sprintf("%s needs your password; handing over the terminal", m.cfg.Exec.Elev.Method))
+		return m.cfg.Exec.Interactive(a)
+	case "enter":
+		pw := []byte(p.input.Value())
+		p.input.SetValue("")
+		if len(pw) == 0 {
+			p.inputErr = "enter your password"
+			return nil
+		}
+		p.busy = true
+		p.inputErr = ""
+		return m.cfg.Exec.StartWithPassword(p.plan, pw)
+	default:
+		var cmd tea.Cmd
+		p.input, cmd = p.input.Update(msg)
+		p.inputErr = ""
+		return cmd
+	}
 }
 
 func (m *Model) start(a actions.Action) tea.Cmd {
@@ -960,6 +1194,8 @@ func (m *Model) popupKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 	case popFile:
 		return m.filePickerKey(p, msg)
+	case popPassword:
+		return m.passwordKey(p, msg)
 	case popInput:
 		return m.inputKey(p, msg)
 	}
@@ -1003,32 +1239,41 @@ func (m *Model) filePickerKey(p *popup, msg tea.KeyPressMsg) tea.Cmd {
 		fp.move(1 << 20)
 	case "h", "left", "backspace":
 		fp.parent()
-		m.fileDir = fp.dir
+		m.rememberPickerDir(fp)
 	case "l", "right":
-		if e, ok := fp.selected(); ok && e.isDir {
+		if e, ok := fp.selected(); ok && e.isDir && !e.saveHere {
 			if err := fp.load(e.path, ""); err == nil {
-				m.fileDir = fp.dir
+				m.rememberPickerDir(fp)
 			}
+		}
+	case "s":
+		if fp.dirOnly {
+			m.rememberPickerDir(fp)
+			return m.pickFile(p, fp.dir, p)
 		}
 	case "enter", "space", " ":
 		e, ok := fp.selected()
 		if !ok {
 			return nil
 		}
+		if e.saveHere {
+			m.rememberPickerDir(fp)
+			return m.pickFile(p, fp.dir, p)
+		}
 		if e.isDir {
 			if err := fp.load(e.path, ""); err == nil {
-				m.fileDir = fp.dir
+				m.rememberPickerDir(fp)
 			}
 			return nil
 		}
-		m.fileDir = fp.dir
+		m.rememberPickerDir(fp)
 		return m.pickFile(p, e.path, p)
 	case ".":
 		fp.toggleHidden()
 		m.showHidden = fp.showHidden
 	case "~":
 		fp.goHome()
-		m.fileDir = fp.dir
+		m.rememberPickerDir(fp)
 	case "/":
 		fp.filtering = true
 		fp.filterIn.SetValue(fp.filter)
@@ -1052,20 +1297,21 @@ func (m *Model) filePickerKey(p *popup, msg tea.KeyPressMsg) tea.Cmd {
 
 func (m *Model) inputKey(p *popup, msg tea.KeyPressMsg) tea.Cmd {
 	k := msg.String()
+	isPath := p.spec.Kind == actions.InputFile || p.spec.Kind == actions.InputDir
 	switch k {
 	case "esc":
 		m.pop = p.back
 	case "tab":
-		if p.spec.Kind == actions.InputFile {
+		if isPath {
 			m.completeInputTab(p, 1)
 		}
 	case "shift+tab":
-		if p.spec.Kind == actions.InputFile && len(p.tabMatches) > 0 {
+		if isPath && len(p.tabMatches) > 0 {
 			m.completeInputTab(p, -1)
 		}
 	case "enter":
 		val := p.input.Value()
-		if p.spec.Kind == actions.InputFile && strings.TrimSpace(val) != "" {
+		if isPath && strings.TrimSpace(val) != "" {
 			val, _ = resolvePath(val, p.baseDir, p.homeDir)
 		}
 		return m.pickFile(p, val, p.back)
@@ -1103,7 +1349,7 @@ func (m *Model) completeInputTab(p *popup, dir int) {
 		return
 	}
 	cur := p.input.Value()
-	completed, base, matches, notice := completePath(cur, p.baseDir, p.homeDir)
+	completed, base, matches, notice := completePath(cur, p.baseDir, p.homeDir, p.spec.Kind == actions.InputDir)
 	p.tabNotice = notice
 	if len(matches) == 0 {
 		p.input.SetValue(completed)

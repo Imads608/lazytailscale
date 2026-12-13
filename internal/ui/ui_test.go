@@ -52,6 +52,8 @@ type fakeSource struct {
 	err      error
 	accounts []tailscale.Account
 	accErr   error
+	inbox    []tailscale.WaitingFile
+	inboxErr error
 	reads    int
 }
 
@@ -66,6 +68,12 @@ func (f *fakeSource) Accounts(context.Context) ([]tailscale.Account, error) {
 	return f.accounts, f.accErr
 }
 
+func (f *fakeSource) Inbox(context.Context) ([]tailscale.WaitingFile, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.inbox, f.inboxErr
+}
+
 type response struct {
 	out, errOut string
 	err         error
@@ -76,6 +84,7 @@ type fakeRunner struct {
 	calls []string
 	stdin []string
 	resp  map[string]response
+	seq   map[string][]response
 }
 
 func (r *fakeRunner) Run(_ context.Context, c run.Command) ([]byte, []byte, error) {
@@ -87,9 +96,19 @@ func (r *fakeRunner) Run(_ context.Context, c run.Command) ([]byte, []byte, erro
 		b, _ := io.ReadAll(c.Stdin)
 		r.stdin = append(r.stdin, string(b))
 	}
-	x, ok := r.resp[key]
+	var x response
+	var ok bool
+	if q := r.seq[key]; len(q) > 0 {
+		x, r.seq[key], ok = q[0], q[1:], true
+	} else {
+		x, ok = r.resp[key]
+	}
 	if !ok {
 		return nil, []byte("unexpected command"), fmt.Errorf("unexpected command %s", key)
+	}
+	if c.Stdout != nil {
+		_, _ = c.Stdout.Write([]byte(x.out))
+		return nil, []byte(x.errOut), x.err
 	}
 	return []byte(x.out), []byte(x.errOut), x.err
 }
@@ -105,7 +124,7 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	src := &fakeSource{snap: fixtureSnapshot(t), accErr: errors.New("Access denied")}
+	src := &fakeSource{snap: fixtureSnapshot(t), accErr: errors.New("Access denied"), inboxErr: errors.New("file access denied")}
 	r := &fakeRunner{resp: map[string]response{}}
 	h := &harness{t: t, src: src, runner: r}
 	m := New(Config{
@@ -312,11 +331,113 @@ func TestCancelledPlanRunsNothing(t *testing.T) {
 	}
 }
 
-func TestPasswordPromptHandsTerminalToSudo(t *testing.T) {
+func TestPasswordPromptInTUIForSudo(t *testing.T) {
+	h := newHarness(t)
+	h.runner.seq = map[string][]response{
+		"sudo -n -- /usr/bin/tailscale down": {
+			{errOut: "sudo: a password is required\n", err: errors.New("exit status 1")},
+		},
+		"sudo -S -p  -- /usr/bin/tailscale down": {
+			{errOut: "Sorry, try again.\nsudo: 1 incorrect password attempt\n", err: errors.New("exit status 1")},
+			{},
+		},
+	}
+
+	h.press("1", "d", "y")
+	if h.m.pop == nil || h.m.pop.kind != popPassword {
+		t.Fatalf("sudo should open inline password prompt, got %+v", h.m.pop)
+	}
+	if !strings.Contains(h.screen(), "Authenticate · Disconnect") || !strings.Contains(h.screen(), "sudo /usr/bin/tailscale down") {
+		t.Fatalf("password prompt missing command context:\n%s", h.screen())
+	}
+
+	// Empty submission rejected inline without calling sudo.
+	h.press("enter")
+	if !strings.Contains(h.screen(), "enter your password") {
+		t.Fatalf("empty password should warn inline:\n%s", h.screen())
+	}
+
+	// Typed password must be masked and never appear in the rendered screen.
+	h.press("b", "a", "d")
+	screen := h.screen()
+	if strings.Contains(screen, "bad") || !strings.Contains(screen, "***") {
+		t.Fatalf("password must be masked in screen:\n%s", screen)
+	}
+	assertDims(t, h.m.render(), 120, 34)
+
+	// Wrong password keeps prompt open with inline error.
+	h.press("enter")
+	if h.m.pop == nil || h.m.pop.kind != popPassword || !strings.Contains(h.screen(), "incorrect password") {
+		t.Fatalf("wrong password should stay open for retry:\n%s", h.screen())
+	}
+
+	// Correct password succeeds, closes popup, never logs the secret, and resets running count.
+	h.press("s", "e", "c", "r", "e", "t", "enter")
+	if h.m.pop != nil || h.m.running != 0 {
+		t.Fatalf("expected clean finish, pop=%+v running=%d", h.m.pop, h.m.running)
+	}
+	if !strings.Contains(h.logText(), "Disconnect: done") {
+		t.Fatalf("log = %s", h.logText())
+	}
+	if strings.Contains(h.logText(), "secret") || strings.Contains(h.logText(), "bad") {
+		t.Fatalf("password must never appear in log: %s", h.logText())
+	}
+	if len(h.runner.stdin) != 2 || h.runner.stdin[0] != "bad\n" || h.runner.stdin[1] != "secret\n" {
+		t.Fatalf("stdin = %q", h.runner.stdin)
+	}
+}
+
+func TestPasswordPromptCancelResetsRunning(t *testing.T) {
 	h := newHarness(t)
 	h.runner.resp["sudo -n -- /usr/bin/tailscale down"] = response{errOut: "sudo: a password is required\n", err: errors.New("exit status 1")}
 	h.press("1", "d", "y")
-	if !strings.Contains(h.logText(), "sudo needs your password") {
+	if h.m.pop == nil || h.m.pop.kind != popPassword || h.m.running != 1 {
+		t.Fatalf("expected password prompt with running=1, pop=%+v running=%d", h.m.pop, h.m.running)
+	}
+	h.press("esc")
+	if h.m.pop != nil || h.m.running != 0 || !strings.Contains(h.logText(), "Disconnect: authentication cancelled") {
+		t.Fatalf("cancel failed: pop=%+v running=%d log=%s", h.m.pop, h.m.running, h.logText())
+	}
+}
+
+func TestSendFileInTUIPasswordValidatesThenStreamsFile(t *testing.T) {
+	h := newHarness(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(path, []byte("file-body"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.m.fileDir = dir
+	h.runner.seq = map[string][]response{
+		"sudo -n -- /usr/bin/tailscale file cp --name=notes.txt - 100.80.0.20:": {
+			{errOut: "sudo: a password is required\n", err: errors.New("exit status 1")},
+			{},
+		},
+		"sudo -v -S -p ": {
+			{},
+		},
+	}
+
+	h.selectPeer("raspberrypi")
+	h.press("f", "enter", "y")
+	if h.m.pop == nil || h.m.pop.kind != popPassword {
+		t.Fatalf("expected password prompt for Taildrop send, got %+v", h.m.pop)
+	}
+	h.press("p", "w", "enter")
+	if h.m.pop != nil || h.m.running != 0 || !strings.Contains(h.logText(), "Send file (Taildrop): done") {
+		t.Fatalf("pop=%+v running=%d log=%s", h.m.pop, h.m.running, h.logText())
+	}
+	if len(h.runner.stdin) != 3 || h.runner.stdin[1] != "pw\n" || h.runner.stdin[2] != "file-body" {
+		t.Fatalf("expected password sent to sudo -v and file streamed to tailscale, got %q", h.runner.stdin)
+	}
+}
+
+func TestDoasHandsTerminalOver(t *testing.T) {
+	h := newHarness(t)
+	h.m.cfg.Exec.Elev.Method = elevate.Doas
+	h.runner.resp["doas -n /usr/bin/tailscale down"] = response{errOut: "doas: Authorization required\n", err: errors.New("exit status 1")}
+	h.press("1", "d", "y")
+	if !strings.Contains(h.logText(), "doas needs your password") {
 		t.Fatalf("log = %s", h.logText())
 	}
 	var handedOver bool
@@ -326,7 +447,7 @@ func TestPasswordPromptHandsTerminalToSudo(t *testing.T) {
 		}
 	}
 	if !handedOver {
-		t.Fatal("expected the terminal to be handed to sudo")
+		t.Fatal("expected the terminal to be handed to doas")
 	}
 }
 
@@ -913,5 +1034,149 @@ func TestTCPFunnelRouteShowsExposureAndWarning(t *testing.T) {
 	plan := h.screen()
 	if h.m.pop == nil || h.m.pop.kind != popPlan || !strings.Contains(plan, "public via Funnel") {
 		t.Fatalf("TCP funnel disable plan missing public warning:\n%s", plan)
+	}
+}
+
+func TestInboxCheckReceiveAndDelete(t *testing.T) {
+	h := newHarness(t)
+	destDir := t.TempDir()
+	h.m.saveDir = destDir
+
+	h.runner.resp["sudo -n -- /usr/bin/tailscale debug localapi GET /localapi/v0/files/"] = response{
+		out:    `[{"Name":"photo.jpg","Size":6},{"Name":"notes.txt","Size":11}]`,
+		errOut: "# doing request GET /localapi/v0/files/\n",
+	}
+	h.runner.resp["sudo -n -- /usr/bin/tailscale debug localapi GET /localapi/v0/files/notes.txt"] = response{
+		out:    "hello inbox",
+		errOut: "# doing request GET /localapi/v0/files/notes.txt\n",
+	}
+	h.runner.resp["sudo -n -- /usr/bin/tailscale debug localapi DELETE /localapi/v0/files/notes.txt"] = response{
+		errOut: "# doing request DELETE /localapi/v0/files/notes.txt\n",
+	}
+	h.runner.resp["sudo -n -- /usr/bin/tailscale debug localapi DELETE /localapi/v0/files/photo.jpg"] = response{
+		errOut: "# doing request DELETE /localapi/v0/files/photo.jpg\n",
+	}
+
+	// Initially [5] Inbox offers 'I check inbox'.
+	if !strings.Contains(h.screen(), "[5] Inbox") || !strings.Contains(h.screen(), "I check inbox") {
+		t.Fatalf("expected Inbox panel before loading:\n%s", h.screen())
+	}
+
+	// Press 5 -> I -> confirm plan with y.
+	h.press("5", "I")
+	if h.m.pop == nil || h.m.pop.kind != popPlan || !strings.Contains(h.screen(), "/localapi/v0/files/") {
+		t.Fatalf("expected Check inbox plan:\n%s", h.screen())
+	}
+	h.press("y")
+	if !h.m.inboxLoaded || len(h.m.inbox) != 2 {
+		t.Fatalf("inbox = %+v loaded=%v", h.m.inbox, h.m.inboxLoaded)
+	}
+	if !strings.Contains(h.screen(), "[5] Inbox 2") || !strings.Contains(h.screen(), "notes.txt") {
+		t.Fatalf("expected waiting files rendered:\n%s", h.screen())
+	}
+
+	// Receive notes.txt (sorted first): press s -> directory picker -> enter on '.' -> plan shows GET + Then DELETE -> y.
+	h.press("s")
+	if h.m.pop == nil || h.m.pop.kind != popFile || !h.m.pop.picker.dirOnly {
+		t.Fatalf("expected directory picker, got %+v", h.m.pop)
+	}
+	if !strings.Contains(h.screen(), ". (save in this folder)") {
+		t.Fatalf("expected save-here entry:\n%s", h.screen())
+	}
+	h.press("enter")
+	if h.m.pop == nil || h.m.pop.kind != popPlan {
+		t.Fatalf("expected Receive file plan, got %+v", h.m.pop)
+	}
+	planScreen := h.screen()
+	if !strings.Contains(planScreen, "Then") || !strings.Contains(planScreen, "DELETE") ||
+		!strings.Contains(planScreen, "/localapi/v0/files/notes.txt") {
+		t.Fatalf("receive plan must show both GET and follow-up DELETE:\n%s", planScreen)
+	}
+	if followCmd, _ := h.m.cfg.Exec.Describe(*h.m.pop.plan.FollowUp); followCmd != "sudo /usr/bin/tailscale debug localapi DELETE /localapi/v0/files/notes.txt" {
+		t.Fatalf("follow-up command = %q", followCmd)
+	}
+	// Verify exact dimensions with Inbox populated and Receive plan open at multiple sizes.
+	for _, sz := range [][2]int{{60, 16}, {80, 24}, {120, 34}} {
+		h.m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		assertDims(t, h.m.render(), sz[0], sz[1])
+	}
+	h.m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	h.press("y")
+
+	// Verify file was written as user with exact content, and removed from inbox.
+	savedPath := filepath.Join(destDir, "notes.txt")
+	got, err := os.ReadFile(savedPath)
+	if err != nil || string(got) != "hello inbox" {
+		t.Fatalf("saved file = %q err=%v; log:\n%s", got, err, h.logText())
+	}
+	if len(h.m.inbox) != 1 || h.m.inbox[0].Name != "photo.jpg" {
+		t.Fatalf("expected notes.txt removed from inbox, got %+v", h.m.inbox)
+	}
+
+	// Delete photo.jpg directly without saving.
+	h.press("D", "y")
+	if len(h.m.inbox) != 0 || !strings.Contains(h.screen(), "no files waiting") {
+		t.Fatalf("expected empty inbox after delete, got %+v\n%s", h.m.inbox, h.screen())
+	}
+}
+
+func TestInboxReceiveFailureCleansStagingAndSkipsDelete(t *testing.T) {
+	h := newHarness(t)
+	destDir := t.TempDir()
+	h.m.saveDir = destDir
+	h.m.inbox = []tailscale.WaitingFile{{Name: "broken.bin", Size: 100}}
+	h.m.inboxLoaded = true
+	h.m.resync()
+
+	h.runner.resp["sudo -n -- /usr/bin/tailscale debug localapi GET /localapi/v0/files/broken.bin"] = response{
+		out:    "file not found\n",
+		errOut: "# doing request GET /localapi/v0/files/broken.bin\n# Response status 404 Not Found\n404 Not Found\n",
+		err:    errors.New("exit status 1"),
+	}
+
+	h.press("5", "s", "s", "y") // 5 -> s (receive) -> s (save here) -> y (confirm)
+
+	entries, err := os.ReadDir(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("failed receive must not leave target or staging files behind: %v", entries)
+	}
+	if len(h.runner.calls) != 1 {
+		t.Fatalf("failed receive must not run follow-up DELETE, calls=%v", h.runner.calls)
+	}
+	if len(h.m.inbox) != 1 {
+		t.Fatalf("file must remain in inbox when download fails, got %+v", h.m.inbox)
+	}
+	// Error log should skip '# doing request / # Response status' chatter and surface status + response body.
+	if !strings.Contains(h.logText(), "Receive file: 404 Not Found: file not found") {
+		t.Fatalf("unexpected error log:\n%s", h.logText())
+	}
+}
+
+func TestInboxAutoLoadsForOperators(t *testing.T) {
+	src := &fakeSource{
+		snap:   fixtureSnapshot(t),
+		accErr: errors.New("Access denied"),
+		inbox:  []tailscale.WaitingFile{{Name: "doc.pdf", Size: 4096}},
+	}
+	r := &fakeRunner{resp: map[string]response{}}
+	h := &harness{t: t, src: src, runner: r}
+	h.m = New(Config{
+		Source:   src,
+		Exec:     &Executor{Bin: bin, Runner: r, Elev: elevate.Elevator{Method: elevate.None, Bin: bin}},
+		Interval: time.Millisecond,
+		GOOS:     "linux",
+		Now:      func() time.Time { return now },
+	})
+	h.m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	h.drive(h.m.Init())
+
+	if !h.m.inboxLoaded || !h.m.inboxAutoPoll || len(h.m.inbox) != 1 {
+		t.Fatalf("operator setup should auto-load inbox: loaded=%v auto=%v files=%+v", h.m.inboxLoaded, h.m.inboxAutoPoll, h.m.inbox)
+	}
+	if !strings.Contains(h.screen(), "[5] Inbox 1") || !strings.Contains(h.screen(), "doc.pdf") {
+		t.Fatalf("expected auto-loaded inbox in screen:\n%s", h.screen())
 	}
 }

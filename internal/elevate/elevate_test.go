@@ -94,3 +94,40 @@ func TestNeedsAuth(t *testing.T) {
 		}
 	}
 }
+
+func TestInlinePasswordCommandsAndWrongPassword(t *testing.T) {
+	e := Elevator{Method: Sudo, Bin: bin}
+	if !e.CanPromptInline() {
+		t.Fatal("sudo should support inline prompting")
+	}
+	c, ok := e.WithStdinPassword(ops.Down())
+	if !ok || join(c.Name, c.Args) != "sudo -S -p  -- /usr/bin/tailscale down" || len(c.Env) != 1 || c.Env[0] != "LC_ALL=C" {
+		t.Fatalf("WithStdinPassword = %q env=%v ok=%v", join(c.Name, c.Args), c.Env, ok)
+	}
+	v, ok := e.ValidateStdin()
+	if !ok || join(v.Name, v.Args) != "sudo -v -S -p " || len(v.Env) != 1 || v.Env[0] != "LC_ALL=C" {
+		t.Fatalf("ValidateStdin = %q env=%v ok=%v", join(v.Name, v.Args), v.Env, ok)
+	}
+	for _, m := range []Method{Doas, Pkexec, None} {
+		other := Elevator{Method: m, Bin: bin}
+		if other.CanPromptInline() {
+			t.Errorf("%s should not claim inline prompting", m)
+		}
+		if _, ok := other.WithStdinPassword(ops.Down()); ok {
+			t.Errorf("%s WithStdinPassword should be false", m)
+		}
+		if _, ok := other.ValidateStdin(); ok {
+			t.Errorf("%s ValidateStdin should be false", m)
+		}
+	}
+	for _, s := range []string{"Sorry, try again.\nsudo: 1 incorrect password attempt", "sudo: no password was provided"} {
+		if !WrongPassword([]byte(s)) {
+			t.Errorf("WrongPassword(%q) = false", s)
+		}
+	}
+	for _, s := range []string{"", "user is not in the sudoers file", "403 Forbidden"} {
+		if WrongPassword([]byte(s)) {
+			t.Errorf("WrongPassword(%q) = true", s)
+		}
+	}
+}

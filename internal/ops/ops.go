@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -32,6 +33,9 @@ func (o Op) String() string { return "tailscale " + strings.Join(o.args, " ") }
 func Up() Op           { return Op{"up", []string{"up"}} }
 func Down() Op         { return Op{"down", []string{"down"}} }
 func ListAccounts() Op { return Op{"list-accounts", []string{"switch", "--list", "--json"}} }
+func ListInbox() Op {
+	return Op{"list-inbox", []string{"debug", "localapi", "GET", "/localapi/v0/files/"}}
+}
 func ClearExitNode() Op {
 	return Op{"clear-exit-node", []string{"set", "--exit-node="}}
 }
@@ -95,15 +99,40 @@ func SendFile(target, name string) (Op, error) {
 	} else if !hostName.MatchString(target) {
 		return Op{}, fmt.Errorf("invalid Taildrop target %q", target)
 	}
+	if err := checkFileName(name); err != nil {
+		return Op{}, err
+	}
+	return Op{"send-file", []string{"file", "cp", "--name=" + name, "-", target + ":"}}, nil
+}
+
+// GetInboxFile streams one waiting Taildrop file to stdout via LocalAPI.
+// lazytailscale writes stdout to the user's chosen destination as the user,
+// so the privileged process never opens or creates paths in the user's tree.
+func GetInboxFile(name string) (Op, error) {
+	if err := checkFileName(name); err != nil {
+		return Op{}, err
+	}
+	return Op{"get-inbox-file", []string{"debug", "localapi", "GET", "/localapi/v0/files/" + url.PathEscape(name)}}, nil
+}
+
+// DeleteInboxFile removes one waiting Taildrop file from this device's inbox.
+func DeleteInboxFile(name string) (Op, error) {
+	if err := checkFileName(name); err != nil {
+		return Op{}, err
+	}
+	return Op{"delete-inbox-file", []string{"debug", "localapi", "DELETE", "/localapi/v0/files/" + url.PathEscape(name)}}, nil
+}
+
+func checkFileName(name string) error {
 	if name == "" || name == "." || name == ".." || len(name) > 255 || strings.ContainsAny(name, "/\\") {
-		return Op{}, fmt.Errorf("invalid file name %q", name)
+		return fmt.Errorf("invalid file name %q", name)
 	}
 	for _, r := range name {
 		if r < ' ' || r == 0x7f {
-			return Op{}, errors.New("file name contains control characters")
+			return errors.New("file name contains control characters")
 		}
 	}
-	return Op{"send-file", []string{"file", "cp", "--name=" + name, "-", target + ":"}}, nil
+	return nil
 }
 
 func checkPath(p string) error {
