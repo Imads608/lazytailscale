@@ -21,6 +21,8 @@ type Command struct {
 	Env []string
 	// Stdin, when set, is streamed to the process.
 	Stdin io.Reader
+	// Stdout, when set, receives the process's stdout directly instead of buffering it.
+	Stdout io.Writer
 }
 
 // String renders the command for display, quoting arguments that need it.
@@ -39,7 +41,12 @@ type OS struct{}
 func (OS) Run(ctx context.Context, c Command) ([]byte, []byte, error) {
 	cmd := c.Exec(ctx)
 	var out, errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if c.Stdout != nil {
+		cmd.Stdout = c.Stdout
+	} else {
+		cmd.Stdout = &out
+	}
+	cmd.Stderr = &errOut
 	err := cmd.Run()
 	if err != nil {
 		err = &Error{Command: c, Stderr: errOut.String(), Err: err}

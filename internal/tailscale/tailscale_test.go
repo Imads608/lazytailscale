@@ -171,6 +171,25 @@ func TestParseAccounts(t *testing.T) {
 	}
 }
 
+func TestParseWaitingFiles(t *testing.T) {
+	files, err := ParseWaitingFiles([]byte(`[{"Name":"zeta.pdf","Size":2048},{"Name":"Alpha.txt","Size":12}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 2 || files[0].Name != "Alpha.txt" || files[0].Size != 12 || files[1].Name != "zeta.pdf" || files[1].Size != 2048 {
+		t.Fatalf("files = %+v", files)
+	}
+	for _, empty := range []string{"", "  ", "null\n", "[]"} {
+		got, err := ParseWaitingFiles([]byte(empty))
+		if err != nil || len(got) != 0 {
+			t.Errorf("ParseWaitingFiles(%q) = %v, %v", empty, got, err)
+		}
+	}
+	if _, err := ParseWaitingFiles([]byte("not json")); err == nil {
+		t.Fatal("expected error for invalid JSON")
+	}
+}
+
 func TestParseNetcheck(t *testing.T) {
 	nc, err := ParseNetcheck(string(fixture(t, "netcheck.txt")))
 	if err != nil {

@@ -73,6 +73,36 @@ func (e Elevator) Interactive(op ops.Op) (c run.Command, ok bool) {
 	}
 }
 
+// CanPromptInline reports whether this method supports reading a password from
+// stdin inside the TUI instead of handing over the terminal.
+func (e Elevator) CanPromptInline() bool { return e.Method == Sudo }
+
+// WithStdinPassword returns a command that reads the password from stdin and
+// runs op directly (for ops that do not also stream a file on stdin).
+func (e Elevator) WithStdinPassword(op ops.Op) (run.Command, bool) {
+	if e.Method != Sudo {
+		return run.Command{}, false
+	}
+	return run.Command{
+		Name: "sudo",
+		Args: append([]string{"-S", "-p", "", "--"}, e.argv(op)...),
+		Env:  []string{"LC_ALL=C"},
+	}, true
+}
+
+// ValidateStdin returns a command that validates credentials from stdin and
+// caches the sudo timestamp for this TTY (used before ops that need stdin for a file).
+func (e Elevator) ValidateStdin() (run.Command, bool) {
+	if e.Method != Sudo {
+		return run.Command{}, false
+	}
+	return run.Command{
+		Name: "sudo",
+		Args: []string{"-v", "-S", "-p", ""},
+		Env:  []string{"LC_ALL=C"},
+	}, true
+}
+
 // Display is the command shown in plans, e.g. "sudo /usr/bin/tailscale down".
 func (e Elevator) Display(op ops.Op) string {
 	argv := e.argv(op)
@@ -103,6 +133,25 @@ var authFailures = []string{
 func NeedsAuth(stderr []byte) bool {
 	s := strings.ToLower(string(stderr))
 	for _, f := range authFailures {
+		if strings.Contains(s, f) {
+			return true
+		}
+	}
+	return false
+}
+
+var wrongPasswordMessages = []string{
+	"sorry, try again",
+	"incorrect password",
+	"no password was provided",
+	"authentication failure",
+}
+
+// WrongPassword reports whether an inline password attempt failed due to a
+// rejected or empty password.
+func WrongPassword(stderr []byte) bool {
+	s := strings.ToLower(string(stderr))
+	for _, f := range wrongPasswordMessages {
 		if strings.Contains(s, f) {
 			return true
 		}

@@ -47,6 +47,16 @@ func (c Client) Accounts(ctx context.Context) ([]Account, error) {
 	return ParseAccounts(out)
 }
 
+// Inbox lists Taildrop files waiting on this device. Without operator rights
+// this fails, and the caller should offer the elevated ops.ListInbox instead.
+func (c Client) Inbox(ctx context.Context) ([]WaitingFile, error) {
+	out, _, err := c.Runner.Run(ctx, c.cmd("debug", "localapi", "GET", "/localapi/v0/files/"))
+	if err != nil {
+		return nil, err
+	}
+	return ParseWaitingFiles(out)
+}
+
 func (c Client) now() time.Time {
 	if c.Now != nil {
 		return c.Now()

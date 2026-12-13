@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -40,8 +42,18 @@ type resultMsg struct {
 	note           string // human summary for actions without useful output
 }
 
-// needsAuthMsg asks the model to retry an elevated action interactively.
-type needsAuthMsg struct{ action actions.Action }
+// needsAuthMsg asks the model to prompt for credentials (inline when supported,
+// otherwise handing over the terminal).
+type needsAuthMsg struct {
+	action   actions.Action
+	terminal bool // force terminal handoff even if inline is supported
+}
+
+// authRetryMsg asks the inline password prompt to show an error and retry.
+type authRetryMsg struct {
+	action actions.Action
+	err    string
+}
 
 func (x *Executor) argv(a actions.Action) []string {
 	argv := append([]string(nil), a.Argv...)
@@ -58,6 +70,9 @@ func (x *Executor) Describe(a actions.Action) (command, runsAs string) {
 		command = x.Elev.Display(a.Op)
 		if a.StdinFile != "" {
 			command += " < " + run.Quote([]string{a.StdinFile})
+		}
+		if a.StdoutFile != "" {
+			command += " > " + run.Quote([]string{a.StdoutFile})
 		}
 		return command, x.Elev.RunsAs()
 	case actions.Copy:
@@ -99,11 +114,34 @@ func (x *Executor) Start(a actions.Action) tea.Cmd {
 				defer stdin.Close()
 				q.Stdin = stdin
 			}
+			stdout, err := openStdout(a)
+			if err != nil {
+				return resultMsg{action: a, err: err}
+			}
+			if stdout != nil {
+				q.Stdout = stdout.f
+			}
 			out, errOut, err := x.Runner.Run(ctx, q)
-			if err != nil && elevate.NeedsAuth(errOut) {
-				if _, canPrompt := x.Elev.Interactive(a.Op); canPrompt {
-					return needsAuthMsg{action: a}
+			if err != nil {
+				if stdout != nil {
+					out = stdout.discard()
 				}
+				if elevate.NeedsAuth(errOut) {
+					if x.Elev.CanPromptInline() {
+						return needsAuthMsg{action: a}
+					}
+					if _, canPrompt := x.Elev.Interactive(a.Op); canPrompt {
+						return needsAuthMsg{action: a, terminal: true}
+					}
+				}
+				return resultMsg{action: a, stdout: out, stderr: errOut, err: err}
+			}
+			if stdout != nil {
+				finalPath, err := stdout.commit()
+				if err != nil {
+					return resultMsg{action: a, stderr: errOut, err: err}
+				}
+				return resultMsg{action: a, stderr: errOut, note: "saved to " + finalPath}
 			}
 			return resultMsg{action: a, stdout: out, stderr: errOut, err: err}
 		}
@@ -134,6 +172,93 @@ func (x *Executor) Start(a actions.Action) tea.Cmd {
 	}
 }
 
+// StartWithPassword runs an elevated action using a password entered in the
+// TUI. The password buffer is cleared as soon as the command finishes.
+func (x *Executor) StartWithPassword(a actions.Action, password []byte) tea.Cmd {
+	if !a.Op.Valid() {
+		clear(password)
+		return result(resultMsg{action: a, err: errors.New("refusing to elevate an unrecognized operation")})
+	}
+	return func() tea.Msg {
+		pwLine := make([]byte, len(password)+1)
+		copy(pwLine, password)
+		pwLine[len(password)] = '\n'
+		clear(password)
+		defer clear(pwLine)
+
+		ctx, cancel := x.context(a)
+		defer cancel()
+
+		// Ops that do not stream a file on stdin pass the password directly to
+		// `sudo -S`, so they work even when sudo credential caching is disabled.
+		if a.StdinFile == "" {
+			c, ok := x.Elev.WithStdinPassword(a.Op)
+			if !ok {
+				return needsAuthMsg{action: a, terminal: true}
+			}
+			c.Stdin = bytes.NewReader(pwLine)
+			stdout, err := openStdout(a)
+			if err != nil {
+				return resultMsg{action: a, err: err}
+			}
+			if stdout != nil {
+				c.Stdout = stdout.f
+			}
+			out, errOut, err := x.Runner.Run(ctx, c)
+			if err != nil {
+				if stdout != nil {
+					out = stdout.discard()
+				}
+				if elevate.WrongPassword(errOut) {
+					return authRetryMsg{action: a, err: "incorrect password — try again"}
+				}
+				return resultMsg{action: a, stdout: out, stderr: errOut, err: err}
+			}
+			if stdout != nil {
+				finalPath, err := stdout.commit()
+				if err != nil {
+					return resultMsg{action: a, stderr: errOut, err: err}
+				}
+				return resultMsg{action: a, stderr: errOut, note: "saved to " + finalPath}
+			}
+			return resultMsg{action: a, stdout: out, stderr: errOut, err: err}
+		}
+
+		// When stdin carries a file (Taildrop send), validate the password via
+		// `sudo -v -S` first, then run the allowlisted op with `sudo -n`.
+		v, ok := x.Elev.ValidateStdin()
+		if !ok {
+			return needsAuthMsg{action: a, terminal: true}
+		}
+		v.Stdin = bytes.NewReader(pwLine)
+		out, errOut, err := x.Runner.Run(ctx, v)
+		if err != nil {
+			if elevate.WrongPassword(errOut) {
+				return authRetryMsg{action: a, err: "incorrect password — try again"}
+			}
+			return resultMsg{action: a, stdout: out, stderr: errOut, err: err}
+		}
+
+		q, ok := x.Elev.Quiet(a.Op)
+		if !ok {
+			return needsAuthMsg{action: a, terminal: true}
+		}
+		stdin, err := openStdin(a)
+		if err != nil {
+			return resultMsg{action: a, err: err}
+		}
+		defer stdin.Close()
+		q.Stdin = stdin
+		out, errOut, err = x.Runner.Run(ctx, q)
+		if err != nil && elevate.NeedsAuth(errOut) {
+			if _, canPrompt := x.Elev.Interactive(a.Op); canPrompt {
+				return needsAuthMsg{action: a, terminal: true}
+			}
+		}
+		return resultMsg{action: a, stdout: out, stderr: errOut, err: err}
+	}
+}
+
 // Interactive runs an elevated action with the terminal handed over, so that
 // sudo, doas or pkexec can prompt for credentials.
 func (x *Executor) Interactive(a actions.Action) tea.Cmd {
@@ -145,18 +270,42 @@ func (x *Executor) Interactive(a actions.Action) tea.Cmd {
 	if err != nil {
 		return result(resultMsg{action: a, err: err})
 	}
+	stdout, err := openStdout(a)
+	if err != nil {
+		if stdin != nil {
+			stdin.Close()
+		}
+		return result(resultMsg{action: a, err: err})
+	}
 	cmd := ic.Exec(context.Background())
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
 	var out, errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if stdout != nil {
+		cmd.Stdout = stdout.f
+	} else {
+		cmd.Stdout = &out
+	}
+	cmd.Stderr = &errOut
 	return tea.ExecProcess(cmd, func(err error) tea.Msg {
 		if stdin != nil {
 			stdin.Close()
 		}
 		if err != nil {
+			errBody := out.Bytes()
+			if stdout != nil {
+				errBody = stdout.discard()
+			}
 			err = &run.Error{Command: ic, Stderr: errOut.String(), Err: err}
+			return resultMsg{action: a, stdout: errBody, stderr: errOut.Bytes(), err: err}
+		}
+		if stdout != nil {
+			finalPath, err := stdout.commit()
+			if err != nil {
+				return resultMsg{action: a, stderr: errOut.Bytes(), err: err}
+			}
+			return resultMsg{action: a, stderr: errOut.Bytes(), note: "saved to " + finalPath}
 		}
 		return resultMsg{action: a, stdout: out.Bytes(), stderr: errOut.Bytes(), err: err}
 	})
@@ -208,6 +357,85 @@ func openStdin(a actions.Action) (*os.File, error) {
 		return nil, fmt.Errorf("cannot read %s: %w", a.StdinFile, err)
 	}
 	return f, nil
+}
+
+type stagingFile struct {
+	f      *os.File
+	tmp    string
+	target string
+	closed bool
+}
+
+// openStdout opens a temporary file in the destination folder as the current
+// user so stdout is streamed directly to disk and published atomically on success.
+func openStdout(a actions.Action) (*stagingFile, error) {
+	if a.StdoutFile == "" {
+		return nil, nil
+	}
+	dir := filepath.Dir(a.StdoutFile)
+	f, err := os.CreateTemp(dir, ".lazytailscale-recv-*")
+	if err != nil {
+		return nil, fmt.Errorf("cannot write to %s: %w", dir, err)
+	}
+	return &stagingFile{f: f, tmp: f.Name(), target: a.StdoutFile}, nil
+}
+
+func (s *stagingFile) discard() []byte {
+	var snippet []byte
+	if !s.closed {
+		if _, err := s.f.Seek(0, io.SeekStart); err == nil {
+			snippet, _ = io.ReadAll(io.LimitReader(s.f, 512))
+		}
+		_ = s.f.Close()
+		s.closed = true
+	}
+	_ = os.Remove(s.tmp)
+	return snippet
+}
+
+func (s *stagingFile) commit() (string, error) {
+	if !s.closed {
+		err := s.f.Close()
+		s.closed = true
+		if err != nil {
+			_ = os.Remove(s.tmp)
+			return "", fmt.Errorf("cannot finish writing %s: %w", s.target, err)
+		}
+	}
+	dir, base := filepath.Dir(s.target), filepath.Base(s.target)
+	dest := s.target
+	for i := 0; i < 8; i++ {
+		err := os.Link(s.tmp, dest)
+		if err == nil {
+			_ = os.Remove(s.tmp)
+			return dest, nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			next, _, uerr := actions.UniqueDestPath(dir, base)
+			if uerr != nil {
+				_ = os.Remove(s.tmp)
+				return "", uerr
+			}
+			dest = next
+			continue
+		}
+		// Fallback for filesystems that do not support hard links.
+		if _, serr := os.Lstat(dest); !errors.Is(serr, os.ErrNotExist) {
+			next, _, uerr := actions.UniqueDestPath(dir, base)
+			if uerr != nil {
+				_ = os.Remove(s.tmp)
+				return "", uerr
+			}
+			dest = next
+		}
+		if rerr := os.Rename(s.tmp, dest); rerr != nil {
+			_ = os.Remove(s.tmp)
+			return "", fmt.Errorf("cannot save %s: %w", dest, rerr)
+		}
+		return dest, nil
+	}
+	_ = os.Remove(s.tmp)
+	return "", fmt.Errorf("cannot find an unused filename for %s", s.target)
 }
 
 // context bounds an action by the executor timeout unless it is Long.

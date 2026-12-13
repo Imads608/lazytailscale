@@ -68,6 +68,17 @@ func TestOSRunnerStreamsStdin(t *testing.T) {
 	}
 }
 
+func TestOSRunnerStreamsStdout(t *testing.T) {
+	if _, err := exec.LookPath("cat"); err != nil {
+		t.Skip("cat not available")
+	}
+	var dst strings.Builder
+	out, _, err := OS{}.Run(context.Background(), Command{Name: "cat", Stdin: strings.NewReader("binary-stream"), Stdout: &dst})
+	if err != nil || len(out) != 0 || dst.String() != "binary-stream" {
+		t.Fatalf("out=%q dst=%q err=%v", out, dst.String(), err)
+	}
+}
+
 func TestTimeoutIsNotDefeatedByAGrandchildHoldingThePipes(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("sh not available")

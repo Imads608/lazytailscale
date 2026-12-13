@@ -174,6 +174,12 @@ type Account struct {
 	Selected bool
 }
 
+// WaitingFile is a Taildrop file waiting in this device's inbox.
+type WaitingFile struct {
+	Name string
+	Size int64
+}
+
 // Label is the account's display name.
 func (a Account) Label() string {
 	if a.Nickname != "" {

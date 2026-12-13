@@ -41,7 +41,8 @@ A keyboard-driven terminal UI for Tailscale, in the spirit of lazygit and lazydo
 - **Peers:** online and offline peers, whether each path is direct or relayed, last-seen times and ping latency, with a `/` filter.
 - **Serve:** this device's Serve routes and their targets, with Funnel exposure highlighted.
 - **Accounts:** the current login. Loading every profile and switching accounts use elevation.
-- **Actions:** ping, SSH (the TUI suspends while the session runs), sending files with Taildrop (via an in-TUI file browser with `/` filter, `Tab`-completed path entry, or drag-and-drop), copying IPs or names, netcheck, connecting and disconnecting, setting or clearing an exit node, testing and opening Serve routes, disabling a route, and switching accounts.
+- **Inbox:** Taildrop files waiting on this device. Checking the inbox, receiving files (streamed and written to your chosen folder as your user), and deleting waiting files use allowlisted elevation.
+- **Actions:** ping, SSH (the TUI suspends while the session runs), sending and receiving files with Taildrop (via an in-TUI file/folder browser with `/` filter, `Tab`-completed path entry, or drag-and-drop), copying IPs or names, netcheck, connecting and disconnecting, setting or clearing an exit node, testing and opening Serve routes, disabling a route, and switching accounts.
 - **Command log:** every command that runs, with its result. Failures include the command's error output.
 
 ## Install
@@ -122,7 +123,7 @@ lazytailscale --tailscale /usr/local/bin/tailscale
 
 | Keys | Action |
 | --- | --- |
-| `tab` / `shift+tab`, `h` / `l`, `1`–`4` | Move between panels |
+| `tab` / `shift+tab`, `h` / `l`, `1`–`5` | Move between panels |
 | `j` / `k`, `g` / `G`, `pgup` / `pgdn` | Move within a panel |
 | `enter` | Open the action menu for the selection |
 | `/`, `esc` | Filter peers, clear the filter |
@@ -138,6 +139,7 @@ Selection shortcuts:
 | Status | `n` netcheck · `u` connect (when stopped) · `d` disconnect · `o` open the login URL (when a login is needed) · `x` stop using exit node · `c` / `C` copy IP / DNS name |
 | Serve | `t` test · `o` open in browser · `c` copy URL · `D` disable |
 | Accounts | `L` load or reload accounts · `w` switch |
+| Inbox | `I` check or refresh inbox · `s` receive file (save & remove) · `S` save copy · `D` delete from inbox |
 
 ## Privileges and safety
 
@@ -153,11 +155,12 @@ Everything you can view comes from unprivileged commands: `tailscale status --js
 | Set / clear exit node | `tailscale set --exit-node=<peer IP>` / `tailscale set --exit-node=` |
 | Disable a Serve route | `tailscale serve --https=<port> --set-path=<path> off` (web) or `tailscale serve --tcp=<port> off` |
 | Send a file (Taildrop) | `tailscale file cp --name=<file name> - <peer>:` |
+| Check / receive / delete Taildrop inbox | `tailscale debug localapi GET /localapi/v0/files/` · `GET /localapi/v0/files/<name>` · `DELETE /localapi/v0/files/<name>` |
 | List / switch accounts | `tailscale switch --list --json` / `tailscale switch <profile ID>` |
 
-Taildrop needs write access to `tailscaled`, so sending a file is privileged too. lazytailscale opens the file as you and streams it to `tailscale file cp -` on stdin, so the root process never opens a path you chose. Disabling a web route always names its path; otherwise `tailscale serve` would remove every route on that port.
+Taildrop needs write access to `tailscaled`, so sending, listing, and receiving files are privileged too. When sending, lazytailscale opens the file as you and streams it to `tailscale file cp -` on stdin; when receiving, it streams the file from stdout and writes it to your chosen folder as you, so the root process never opens or writes paths in your directories. Disabling a web route always names its path; otherwise `tailscale serve` would remove every route on that port.
 
-With `--elevate sudo` (the default), lazytailscale first tries `sudo -n`. If a password is needed, it hands the terminal to `sudo` to prompt for it, then resumes. `doas` works the same way. `pkexec` always prompts through polkit. Use `none` only if your user already has operator rights.
+With `--elevate sudo` (the default), lazytailscale first tries `sudo -n`. If a password is needed, it opens an in-TUI masked password prompt and passes the password to `sudo -S` (with `ctrl+t` available to hand the terminal directly to `sudo` for hardware keys or custom PAM flows). `doas` hands over the terminal, `pkexec` prompts through polkit, and `none` skips elevation for users who already have operator rights.
 
 The TUI also detects when you're connected over Tailscale, using `$SSH_CONNECTION`. In that case, disconnecting or switching accounts warns that your own session will be cut off.
 

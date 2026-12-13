@@ -21,6 +21,7 @@ func TestConstructorsBuildExactArgs(t *testing.T) {
 		{Up(), "up", "up"},
 		{Down(), "down", "down"},
 		{ListAccounts(), "list-accounts", "switch --list --json"},
+		{ListInbox(), "list-inbox", "debug localapi GET /localapi/v0/files/"},
 		{ClearExitNode(), "clear-exit-node", "set --exit-node="},
 		{must(SetExitNode("100.80.0.20")), "set-exit-node", "set --exit-node=100.80.0.20"},
 		{must(SetExitNode("fd7a:115c:a1e0::14")), "set-exit-node", "set --exit-node=fd7a:115c:a1e0::14"},
@@ -30,6 +31,8 @@ func TestConstructorsBuildExactArgs(t *testing.T) {
 		{must(ServeOff("tcp", 5432, "")), "serve-off", "serve --tcp=5432 off"},
 		{must(SendFile("100.80.0.20", "notes.txt")), "send-file", "file cp --name=notes.txt - 100.80.0.20:"},
 		{must(SendFile("pixel.tail1234.ts.net", "-rf")), "send-file", "file cp --name=-rf - pixel.tail1234.ts.net:"},
+		{must(GetInboxFile("report #1.pdf")), "get-inbox-file", "debug localapi GET /localapi/v0/files/report%20%231.pdf"},
+		{must(DeleteInboxFile("report #1.pdf")), "delete-inbox-file", "debug localapi DELETE /localapi/v0/files/report%20%231.pdf"},
 	}
 	for _, c := range cases {
 		if !c.op.Valid() || c.op.Name() != c.name || strings.Join(c.op.Args(), " ") != c.args {
@@ -58,6 +61,12 @@ func TestConstructorsRejectInjection(t *testing.T) {
 		func() error { _, err := SendFile("host", ".."); return err },
 		func() error { _, err := SendFile("host", ""); return err },
 		func() error { _, err := SendFile("host", "a\nb"); return err },
+		func() error { _, err := GetInboxFile("../etc/passwd"); return err },
+		func() error { _, err := GetInboxFile(".."); return err },
+		func() error { _, err := GetInboxFile(""); return err },
+		func() error { _, err := GetInboxFile("a/b"); return err },
+		func() error { _, err := DeleteInboxFile("a\\b"); return err },
+		func() error { _, err := DeleteInboxFile("bad\x00name"); return err },
 	}
 	for i, f := range bad {
 		if f() == nil {

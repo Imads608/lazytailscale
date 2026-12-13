@@ -247,6 +247,25 @@ func ParseAccounts(b []byte) ([]Account, error) {
 	return accts, nil
 }
 
+// ParseWaitingFiles parses the JSON array from LocalAPI GET /localapi/v0/files/.
+func ParseWaitingFiles(b []byte) ([]WaitingFile, error) {
+	if len(strings.TrimSpace(string(b))) == 0 {
+		return nil, nil
+	}
+	var files []WaitingFile
+	if err := json.Unmarshal(b, &files); err != nil {
+		return nil, fmt.Errorf("parse taildrop inbox: %w", err)
+	}
+	sort.Slice(files, func(i, j int) bool {
+		li, lj := strings.ToLower(files[i].Name), strings.ToLower(files[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return files[i].Name < files[j].Name
+	})
+	return files, nil
+}
+
 var regionLine = regexp.MustCompile(`^-\s*([A-Za-z0-9-]+):\s*(\S*)\s*\((?:derp\d+,\s*)?(.*)\)$`)
 
 // ParseNetcheck parses the human-readable report of `tailscale netcheck`.
