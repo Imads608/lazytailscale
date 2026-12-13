@@ -46,11 +46,53 @@ A keyboard-driven terminal UI for Tailscale, in the spirit of lazygit and lazydo
 
 ## Install
 
-Requires Go 1.26 or newer and the `tailscale` CLI.
+Linux is the supported release platform for now. Install Tailscale first, with
+`tailscaled` running and logged in. The `tailscale` CLI must be on your PATH (or
+specified with `--tailscale`).
+
+### Linux binaries (no Go required)
+
+Versioned downloads are published on [GitHub Releases](https://github.com/Imads608/lazytailscale/releases).
+If no release is available yet, use the source installation below.
+
+Run `uname -m` to choose the archive:
+
+| Machine | Archive suffix |
+| --- | --- |
+| `x86_64` (Intel/AMD PCs) | `_linux_amd64.tar.gz` |
+| `aarch64` / `arm64` (64-bit ARM, including Raspberry Pi OS 64-bit) | `_linux_arm64.tar.gz` |
+
+Download **one** archive and `checksums.txt` from the **same release** into a fresh
+directory. From that directory, verify the download and install it for your user:
 
 ```bash
-go install github.com/Imads608/lazytailscale/cmd/lazytailscale@latest
+sha256sum --check --ignore-missing checksums.txt &&
+tar -xzf lazytailscale_*_linux_*.tar.gz &&
+install -Dm755 lazytailscale "$HOME/.local/bin/lazytailscale" &&
+"$HOME/.local/bin/lazytailscale" --version
 ```
+
+Ensure `~/.local/bin` is on your PATH; add this to your shell's startup file if needed:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Run `lazytailscale` without `sudo`. Individual privileged actions request elevation
+when needed. SSH and browser actions use `ssh` and `xdg-open`, respectively.
+
+To update, repeat the download and installation steps with a newer release.
+To uninstall, remove `~/.local/bin/lazytailscale`; this does not change Tailscale.
+
+### From source
+
+Requires Go 1.26 or newer:
+
+```bash
+GOBIN="$HOME/.local/bin" go install github.com/Imads608/lazytailscale/cmd/lazytailscale@latest
+```
+
+From a local checkout, use `GOBIN="$HOME/.local/bin" go install ./cmd/lazytailscale`.
 
 ## Usage
 
@@ -146,6 +188,27 @@ The code is split into modules:
 - `internal/ui` is the Bubble Tea interface and executor.
 
 The throwaway UI prototype that led to the lazygit-style panes layout is kept on the [`prototype/ui-variants`](https://github.com/Imads608/lazytailscale/tree/prototype/ui-variants/prototype) branch.
+
+### Linux releases
+
+With GoReleaser v2.20.6 installed, build and verify the release packages locally:
+
+```bash
+goreleaser check
+goreleaser release --snapshot --clean --skip=publish
+bash scripts/test-release.sh
+```
+
+Snapshots stay in the ignored `dist/` directory and are not published. CI builds
+the packages and tests installation natively on Linux x86_64 and ARM64. The smoke
+test checks the archives' SHA256 hashes and starts an installed binary with no Go
+or Tailscale on PATH; it does not modify a live tailnet.
+
+To publish, merge the desired changes into `main`, then push an approved version
+tag such as `v0.1.0`. The Release workflow reruns CI and publishes the Linux archives
+and `checksums.txt` only if the tagged commit is on `main` and all checks pass.
+The version embedded in `lazytailscale --version` matches the tag without its `v`
+prefix. Tags with prerelease suffixes are marked as prereleases.
 
 ## License
 
