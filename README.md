@@ -50,10 +50,23 @@ Linux is the supported release platform for now. Install Tailscale first, with
 `tailscaled` running and logged in. The `tailscale` CLI must be on your PATH (or
 specified with `--tailscale`).
 
-### Linux binaries (no Go required)
+### Linux quick install (no Go required)
+
+Install the latest Linux release (`amd64` or `arm64`) into `~/.local/bin` with SHA256 verification:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Imads608/lazytailscale/main/install.sh | sh
+```
+
+To pin a version or change the target directory:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Imads608/lazytailscale/main/install.sh | sh -s -- --version v0.1.0 --dir "$HOME/.local/bin"
+```
+
+### Manual Linux download
 
 Versioned downloads are published on [GitHub Releases](https://github.com/Imads608/lazytailscale/releases).
-If no release is available yet, use the source installation below.
 
 Run `uname -m` to choose the archive:
 
